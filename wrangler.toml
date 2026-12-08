@@ -1,0 +1,23 @@
+name = "p2p-flashcard-worker"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+SITE_URL = "https://peer-2-peer.co.za"
+MAX_PAGES = "18"
+MIN_TEXT_CHARS = "120"
+
+# Reusing your existing D1 Database
+[[d1_databases]]
+binding = "DB"
+database_name = "peer_db"
+database_id = "f868485b-bba1-4158-b8f5-76b98fec8c79"
+
+# Reusing your existing R2 Bucket
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "p2p-resources"
+
+[observability]
+enabled = true
