@@ -280,7 +280,7 @@ async function purgeR2(env, r2Key){
 // ---------- ROUTER ----------
 export default {
   async fetch(request, env){
-    const cors = corsHeaders(request);
+    const cors = cors(request); // FIXED: Changed from corsHeaders(request) to cors(request)
     if(request.method==="OPTIONS") return new Response(null,{status:204,headers:cors});
     const url = new URL(request.url);
     const path = url.pathname;
