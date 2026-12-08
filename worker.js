@@ -16,7 +16,8 @@ const ALLOWED = new Set([
 ]);
 
 // ---------- utils ----------
-function cors(request){
+// FIXED: Renamed function to corsHeaders to avoid collision with the variable 'cors'
+function corsHeaders(request){
   const o = request.headers.get("Origin");
   const h = {"Access-Control-Allow-Methods":"GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers":"Content-Type, Authorization, X-Session-Email, X-Session-Id",
@@ -24,6 +25,7 @@ function cors(request){
   if(o && ALLOWED.has(o)) h["Access-Control-Allow-Origin"]=o;
   return h;
 }
+
 const json = (d,s,c)=> new Response(JSON.stringify(d),
   {status:s||200, headers:{...c,"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"}});
 function uuid(){ return crypto.randomUUID ? crypto.randomUUID() : 'fc-'+Date.now().toString(36)+Math.random().toString(36).slice(2,10); }
@@ -280,7 +282,8 @@ async function purgeR2(env, r2Key){
 // ---------- ROUTER ----------
 export default {
   async fetch(request, env){
-    const cors = cors(request); // FIXED: Changed from corsHeaders(request) to cors(request)
+    // FIXED: Call corsHeaders function, store in cors variable
+    const cors = corsHeaders(request); 
     if(request.method==="OPTIONS") return new Response(null,{status:204,headers:cors});
     const url = new URL(request.url);
     const path = url.pathname;
