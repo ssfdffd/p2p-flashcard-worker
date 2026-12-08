@@ -1,11 +1,11 @@
 // ============================================================
-// PEER-2-Peer PRO | Flashcard Worker — FINAL
+// PEER-2-Peer PRO | Flashcard Worker — FINAL (FIXED)
 // Features: TXT + PDF + DOCX + PPTX, 18-page chunking,
 // Process & Purge (R2 auto-deletion), image skipping.
 // Zero dependencies. Safe for Quick Edit.
 // ============================================================
 
-const MAX_CHUNK = 18;           // pages or slides per chunk
+const MAX_CHUNK = 18;
 const MAX_FILE_BYTES = 12 * 1024 * 1024;
 const MIN_TEXT_CHARS = 120;
 
@@ -74,23 +74,7 @@ async function readZipEntries(buf){
   return out;
 }
 
-// ---------- Format extractors (with chunking) ----------
-
-// DOCX: paragraphs are <w:p> tags. Estimate ~40 paras per page.
-function extractDocxText(buf, startPara, endPara){
-  const z = await readZipEntries(buf); // NOTE: needs async wrapper — see below
-  const xml = new TextDecoder().decode(z["word/document.xml"] || new Uint8Array(0));
-  const paras = xml.split('</w:p>').map(p => {
-    const isHeading = /<w:pStyle w:val="(Heading[1-6]|Title|Subtitle)"/.test(p);
-    const text = p.replace(/<[^>]+>/g,'').replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').trim();
-    return { text, isHeading };
-  }).filter(p => p.text.length > 0);
-  const chunk = paras.slice(startPara, endPara);
-  const text = chunk.map(p => (p.isHeading ? '\n\n[HD] ' : '') + p.text).join('\n');
-  return { text, total: paras.length, unit: 'paragraph', perPage: 40 };
-}
-
-// PPTX: each slide is a separate XML file — exact chunking.
+// ---------- PPTX extractor ----------
 function extractPptxText(z, startSlide, endSlide){
   const keys = Object.keys(z)
     .filter(k => /^ppt\/slides\/slide\d+\.xml$/.test(k))
@@ -105,7 +89,7 @@ function extractPptxText(z, startSlide, endSlide){
   return { text: slides.join('\n\n'), total: keys.length, unit: 'slide' };
 }
 
-// PDF: heuristic stream-based chunking.
+// ---------- PDF extractor ----------
 async function extractPdfText(buf, startPage, endPage){
   const d = new Uint8Array(buf);
   const latin1 = new TextDecoder('iso-8859-1').decode(d);
@@ -130,7 +114,7 @@ async function extractPdfText(buf, startPage, endPage){
   return { text: chunks.join('\n').replace(/\n{3,}/g,'\n\n').trim(), total: pages, unit: 'page' };
 }
 
-// ---------- Single converter dispatcher (magic-byte sniffing) ----------
+// ---------- Single converter dispatcher ----------
 async function convertToText(buffer, filename, startUnit, endUnit){
   const d = new Uint8Array(buffer);
   const warnings = [];
@@ -196,7 +180,7 @@ function looksScanned(text, pages){
   return (c/Math.max(pages,1)) < 40;
 }
 
-// ---------- 5-method pipeline (same as before) ----------
+// ---------- 5-method pipeline ----------
 const STOP = new Set("a an the and or but if then else of to in on at by for with without from into onto over under is are was were be been being do does did doing have has had having this that these those it its as not no yes can could will would shall should may might must about above after again all also am any because before between both each few more most other some such only own same so than too very just now here there when where why how i me my myself we our ourselves you your yourself he him his himself she her hers herself they them their themselves what which who whom that".split(" "));
 function stem(w){
   w=w.toLowerCase();
@@ -338,13 +322,11 @@ export default {
         const buf = await file.arrayBuffer();
         if(buf.byteLength > MAX_FILE_BYTES) return json({error:"File too large (max 12MB)"},413,cors);
 
-        // Save to R2 (temporary — will be purged after all chunks)
         const docId = uuid();
         const ext = (file.name.split('.').pop()||'bin').toLowerCase();
         const r2Key = `flashcards/temp/${scope}/${u.user_id}/${docId}.${ext}`;
         await env.BUCKET.put(r2Key, buf, { httpMetadata:{ contentType: file.type||"application/octet-stream" } });
 
-        // Process Chunk 1 (units 0 to MAX_CHUNK)
         let parsed;
         try{
           parsed = await convertToText(buf, file.name, 0, MAX_CHUNK);
@@ -356,13 +338,11 @@ export default {
         const text = prepareText(parsed.text);
         const totalPages = parsed.total;
 
-        // Image-only guard — skip gracefully, don't fail
         if(looksScanned(text, Math.min(totalPages, MAX_CHUNK))){
           await purgeR2(env, r2Key);
           return json({error:"No selectable text found in first chunk (likely scanned/image). Upload a text-based file."},422,cors);
         }
 
-        // Pipeline
         const sents = sentences(text);
         const paragraphs = text.split(/\n{2,}/).filter(p=>p.trim().length>20);
         const tfs = buildTfIdf(paragraphs);
@@ -370,7 +350,6 @@ export default {
         cards = validateAll(cards, text);
         cards = dedupe(cards);
 
-        // Save metadata + cards
         await upsertDocument(env, {
           id: docId, uploaderId: u.user_id, schoolId: u.school_name||null,
           scope, filename: file.name, subject, grade: grade||null, topic,
@@ -381,7 +360,7 @@ export default {
         const saved = await insertCards(env, rows);
 
         const finished = totalPages <= MAX_CHUNK;
-        if(finished) await purgeR2(env, r2Key); // all done — purge immediately
+        if(finished) await purgeR2(env, r2Key);
 
         return json({
           success:true, documentId:docId, format:parsed.format,
@@ -403,7 +382,6 @@ export default {
         if(!doc) return json({error:"Document not found"},404,cors);
         if(doc.last_processed_page >= doc.total_pages) return json({error:"Already finished"},400,cors);
 
-        // Fetch file from R2
         const ext = doc.filename.split('.').pop();
         const r2Key = `flashcards/temp/${doc.scope}/${doc.uploader_id}/${document_id}.${ext}`;
         const obj = await env.BUCKET.get(r2Key);
@@ -422,7 +400,6 @@ export default {
 
         const text = prepareText(parsed.text);
 
-        // Image-only chunk — skip gracefully, advance pointer
         if(looksScanned(text, Math.min(endUnit - startUnit, 1)) || text.length < MIN_TEXT_CHARS){
           await env.DB.prepare("UPDATE documents SET last_processed_page=? WHERE id=?").bind(endUnit, document_id).run();
           const finished = endUnit >= doc.total_pages;
