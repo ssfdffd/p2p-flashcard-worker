@@ -3,7 +3,6 @@
 // 7-method pipeline, chunking, Process & Purge
 // Endpoints match frontend exactly
 // ============================================================
-
 const MAX_CHUNK = 18;
 const MAX_FILE_BYTES = 12 * 1024 * 1024;
 const MIN_TEXT_CHARS = 80;
