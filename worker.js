@@ -1,10 +1,7 @@
 // ============================================================
-// PEER-2-Peer PRO | Flashcard Worker — FINAL v5
-// 7-method pipeline:
-//   1-5  Automatic text methods (definitions, cloze, relationships, headings, questions)
-//   6    Formula Engine  — [RULE]/[FORMULA]/[VARS]/[SOLVE_FOR] -> infinite "twisted" maths cards
-//   7    Theory Syntax   — [DEF]/[LIST]/[TYPES]/[REASON]/[TIMELINE]/[COMPARE]/[DIAGRAM]/[MNEMONIC]
-// Formats: TXT + PDF + DOCX + PPTX. Zero dependencies. No eval(). Safe for Quick Edit.
+// PEER-2-Peer PRO | Flashcard Worker — FINAL v6 (FIXED)
+// 7-method pipeline, chunking, Process & Purge
+// Endpoints match frontend exactly
 // ============================================================
 
 const MAX_CHUNK = 18;
@@ -70,7 +67,6 @@ function decodeXml(s){
           .replace(/&#(\d+);/g,(m,n)=>String.fromCodePoint(+n))
           .replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&');
 }
-
 const memo = new WeakMap();
 const memoFor = buf => { let m = memo.get(buf); if(!m){ m = {}; memo.set(buf,m); } return m; };
 
@@ -200,7 +196,6 @@ async function loadPdf(buffer){
     re.lastIndex = end + 6;
   }
   const pdf = {d, objs, pages:[], cmaps:{}};
-
   for(const k of Object.keys(objs)){
     const o = objs[k];
     if(o.ds >= 0 && /\/Type\s*\/ObjStm/.test(o.dict)){
@@ -216,7 +211,6 @@ async function loadPdf(buffer){
       }
     }
   }
-
   let root = null;
   for(const k in objs){
     const dc = objs[k].dict;
@@ -1160,204 +1154,285 @@ function validate(cards, sourceNorm){
   });
 }
 
+// ---------- Processing with chunking ----------
+async function processFrom(buf, filename, start){
+  let cur = start, skipped = 0;
+  while(true){
+    const parsed = await convertToText(buf, filename, cur, cur + MAX_CHUNK);
+    const total = parsed.total;
+    const end = Math.min(cur + MAX_CHUNK, total);
+    const base = { from: cur, end, total, unit: parsed.unit, format: parsed.format, warnings: parsed.warnings || [], skippedChunks: skipped };
+    const text = prepareText(parsed.text);
+    if(text.length >= MIN_TEXT_CHARS){
+      const structured = extractStructured(text);
+      const autoCards = runPipeline(structured.rest);
+      let cards = [...structured.cards, ...autoCards];
+      cards = validate(cards, norm(structured.rest)).slice(0, 300);
+      cards = dedupe(cards).slice(0, MAX_CARDS_PER_CHUNK);
+      return { ...base, cards, hasText: true, warnings: [...(structured.warnings||[]), ...(parsed.warnings||[])] };
+    }
+    skipped++;
+    if(end >= total || skipped > MAX_SKIP_CHUNKS) return { ...base, skippedChunks: skipped, cards: [], hasText: false };
+    cur = end;
+  }
+}
+
+// ---------- D1 helpers ----------
+async function upsertDocument(env, doc){
+  await env.DB.prepare(`INSERT INTO documents (id,uploader_id,school_id,scope,filename,subject,grade,topic,total_pages,last_processed_page,file_deleted)
+    VALUES (?,?,?,?,?,?,?,?,?,?,0)
+    ON CONFLICT(id) DO UPDATE SET last_processed_page=excluded.last_processed_page`)
+    .bind(doc.id,doc.uploaderId,doc.schoolId,doc.scope,doc.filename,doc.subject,doc.grade,doc.topic,doc.totalPages,doc.lastProcessed).run();
+}
+async function markFileDeleted(env, id){
+  try{ await env.DB.prepare("UPDATE documents SET file_deleted=1 WHERE id=?").bind(id).run(); }catch(e){}
+}
+async function insertCards(env, cards){
+  if(!cards.length) return 0;
+  const st = env.DB.prepare(`INSERT OR IGNORE INTO flashcards (id,document_id,owner_id,school_id,scope,subject,grade,topic,front_text,back_text,generation_method,provenance_ref,normalized_hash,approval_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  let saved = 0;
+  for(let i = 0; i < cards.length; i += 50){
+    const res = await env.DB.batch(cards.slice(i, i + 50).map(c => st.bind(c.id, c.documentId, c.ownerId, c.schoolId, c.scope, c.subject, c.grade, c.topic, c.front, c.back, c.method, c.src, c.hash, "approved")));
+    for(const r of res) saved += (r && r.meta && r.meta.changes) || 0;
+  }
+  return saved;
+}
+function toRows(cards, ctx){
+  return cards.map(c => ({
+    id: uuid(),
+    documentId: ctx.documentId,
+    ownerId: ctx.ownerId,
+    schoolId: ctx.schoolId,
+    scope: ctx.scope,
+    subject: ctx.subject,
+    grade: ctx.grade,
+    topic: ctx.topic,
+    front: c.front,
+    back: c.back,
+    method: c.method,
+    src: c.src,
+    hash: hash((ctx.scope === "personal" ? ctx.ownerId : ctx.scope) + "|" + c.normalized_hash)
+  }));
+}
+async function browse(env, {subject,grade,topic,schoolName,userId}){
+  const w=["approval_status='approved'"], p=[];
+  w.push(`( scope='platform' OR (scope='school' AND school_id=?) OR (scope='personal' AND owner_id=?) )`);
+  p.push(schoolName||"", userId||"");
+  if(subject){w.push("subject=?");p.push(subject);}
+  if(grade){w.push("grade=?");p.push(grade);}
+  if(topic){w.push("topic=?");p.push(topic);}
+  const {results}=await env.DB.prepare(`SELECT id,front_text,back_text,generation_method,scope FROM flashcards WHERE ${w.join(" AND ")} ORDER BY RANDOM() LIMIT 60`).bind(...p).all();
+  return results.map(r=>({id:r.id,front:r.front_text,back:r.back_text,method:r.generation_method,scope:r.scope}));
+}
+async function saveProgress(env, userId, cardId, status){
+  await env.DB.prepare(`INSERT INTO flashcard_progress(user_id,card_id,status,updated_at) VALUES (?,?,?,strftime('%s','now')) ON CONFLICT(user_id,card_id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at`).bind(userId,cardId,status).run();
+}
+async function stats(env, userId, schoolName){
+  return env.DB.prepare(`SELECT (SELECT COUNT(*) FROM flashcards WHERE scope='platform' AND approval_status='approved') platform,(SELECT COUNT(*) FROM flashcards WHERE scope='school' AND school_id=? AND approval_status='approved') school,(SELECT COUNT(*) FROM flashcards WHERE scope='personal' AND owner_id=?) personal,(SELECT COUNT(*) FROM flashcard_progress WHERE user_id=? AND status='known') mastered`).bind(schoolName||"",userId,userId).first();
+}
+async function purgeR2(env, r2Key){
+  try{ await env.BUCKET.delete(r2Key); return true; }catch(e){ console.warn("Purge failed:", e); return false; }
+}
+
 // ============================================================
-// ROUTER + handlers
+// ROUTER — matches frontend endpoints exactly
 // ============================================================
 export default {
-  async fetch(request, env, ctx){
-    const url = new URL(request.url);
+  async fetch(request, env){
     const cors = corsHeaders(request);
-
-    if(request.method === "OPTIONS"){
-      return new Response(null, {status:204, headers:cors});
-    }
+    if(request.method === "OPTIONS") return new Response(null, {status:204, headers:cors});
+    const url = new URL(request.url);
+    const path = url.pathname;
 
     try{
-      if(url.pathname === "/api/health") return json({ok:true, ts:Date.now()}, 200, cors);
-      if(url.pathname === "/api/extract" && request.method === "POST")   return await handleExtract(request, env, cors, ctx);
-      if(url.pathname === "/api/flashcards" && request.method === "GET") return await handleListFlashcards(request, env, cors, url);
-      if(url.pathname === "/api/generate" && request.method === "POST")  return await handleGenerate(request, env, cors);
-      return json({error:"Not found"}, 404, cors);
+      // Health / diagnose
+      if(path === "/" || path === "/health" || path === "/api/diagnose")
+        return json({status:"OK", service:"p2p-flashcard-worker", mode:"7-method-chunking-purge",
+          formats:["pdf","docx","pptx","txt"], d1:!!env.DB, r2:!!env.BUCKET, maxChunk:MAX_CHUNK,
+          methods:["regex","cloze","relationship","heading","question","formula_engine","theory_syntax"]}, 200, cors);
+
+      // Browse flashcards
+      if(path === "/api/flashcards" && request.method === "GET"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        const cards = await browse(env, {
+          subject: url.searchParams.get("subject") || "",
+          grade: url.searchParams.get("grade") || "",
+          topic: url.searchParams.get("topic") || "",
+          schoolName: u.school_name || "",
+          userId: u.user_id
+        });
+        return json({success:true, cards}, 200, cors);
+      }
+
+      // Algorithmic generate (grade-based math)
+      if(path === "/api/flashcards/generate" && request.method === "POST"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        const {grade, count=12} = await request.json();
+        if(!grade) return json({error:"grade required"}, 400, cors);
+        return json({success:true, cards:generateAlgorithmic(grade, Math.min(Number(count)||12, 60))}, 200, cors);
+      }
+
+      // UPLOAD — Chunk 1
+      if(path === "/api/flashcards/upload" && request.method === "POST"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        const fd = await request.formData();
+        const file = fd.get("file");
+        const subject = (fd.get("subject") || "General").trim();
+        const grade = (fd.get("grade") || "").trim();
+        const topic = (fd.get("topic") || "General").trim();
+        const scope = ["platform","school","personal"].includes(fd.get("scope")) ? fd.get("scope") : "personal";
+        if(!file || typeof file === "string") return json({error:"No file"}, 400, cors);
+
+        const buf = await file.arrayBuffer();
+        if(buf.byteLength > MAX_FILE_BYTES) return json({error:"File too large (max 12MB)"}, 413, cors);
+
+        // Save to R2 temporarily
+        const docId = uuid();
+        const ext = extOf(file.name);
+        const r2Key = tempKey(scope, u.user_id, docId, file.name);
+        await env.BUCKET.put(r2Key, buf, { httpMetadata:{ contentType: file.type || "application/octet-stream" } });
+
+        // Process Chunk 1
+        let r;
+        try{
+          r = await processFrom(buf, file.name, 0);
+        }catch(e){
+          await purgeR2(env, r2Key);
+          return json({error:e.message}, 422, cors);
+        }
+
+        const finished = r.end >= r.total;
+
+        // If finished and no cards, purge and error
+        if(!r.cards.length && finished){
+          await purgeR2(env, r2Key);
+          return json({error: r.hasText
+            ? "Text was found, but no flashcard-worthy content could be built. Try using [DEF:], [LIST:], [RULE:] syntax blocks, or write full sentences with definitions and bullet lists."
+            : "No readable text found. This file looks like images only (scanned pages). Upload a file that contains real text."
+          }, 422, cors);
+        }
+
+        // If not finished, keep file in R2 for continue
+        // If finished, we can purge immediately
+        if(finished){
+          await purgeR2(env, r2Key);
+        }
+
+        await upsertDocument(env, {
+          id: docId, uploaderId: u.user_id, schoolId: u.school_name || null,
+          scope, filename: file.name, subject, grade: grade || null, topic,
+          totalPages: r.total, lastProcessed: r.end
+        });
+        const rows = toRows(r.cards, {
+          documentId: docId, ownerId: u.user_id, schoolId: u.school_name || null,
+          scope, subject, grade: grade || 0, topic
+        });
+        const saved = await insertCards(env, rows);
+        if(finished) await markFileDeleted(env, docId);
+
+        const unit = r.unit;
+        let message;
+        if(finished) message = "Document fully processed. Your original file was not kept.";
+        else if(!r.cards.length) message = `No readable text in ${unit}s 1-${r.end} (images are skipped). Click 'Continue' for more.`;
+        else if(r.skippedChunks) message = `Image-only ${unit}s were skipped. Processed up to ${unit} ${r.end}. Click 'Continue' for more.`;
+        else message = `Chunk 1 complete (${r.end} ${unit}s). Click 'Continue' for more.`;
+
+        return json({
+          success:true, documentId:docId, format:r.format, unit,
+          totalPages: r.total, lastProcessed: r.end,
+          generated: r.cards.length, saved,
+          warnings: r.warnings || [],
+          finished,
+          cards: rows.slice(0, 150).map(x => ({id:x.id, front:x.front, back:x.back, method:x.method})),
+          message
+        }, 201, cors);
+      }
+
+      // CONTINUE — next chunk
+      if(path === "/api/flashcards/continue" && request.method === "POST"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        const { document_id } = await request.json();
+        const doc = await env.DB.prepare("SELECT * FROM documents WHERE id=? AND uploader_id=?").bind(document_id, u.user_id).first();
+        if(!doc) return json({error:"Document not found"}, 404, cors);
+        if(doc.last_processed_page >= doc.total_pages) return json({error:"Already finished"}, 400, cors);
+
+        const ext = extOf(doc.filename);
+        const r2Key = tempKey(doc.scope, doc.uploader_id, document_id, doc.filename);
+        const obj = await env.BUCKET.get(r2Key);
+        if(!obj) return json({error:"File expired from temporary storage. Please re-upload."}, 410, cors);
+        const buf = await obj.arrayBuffer();
+
+        let r;
+        try{
+          r = await processFrom(buf, doc.filename, doc.last_processed_page);
+        }catch(e){
+          return json({error:"Could not read next chunk: "+e.message}, 422, cors);
+        }
+
+        const finished = r.end >= r.total;
+        const rows = toRows(r.cards, {
+          documentId: document_id, ownerId: u.user_id, schoolId: doc.school_id || null,
+          scope: doc.scope, subject: doc.subject, grade: doc.grade || 0, topic: doc.topic
+        });
+        const saved = await insertCards(env, rows);
+
+        await env.DB.prepare("UPDATE documents SET last_processed_page=? WHERE id=?").bind(r.end, document_id).run();
+
+        if(finished){
+          await purgeR2(env, r2Key);
+          await markFileDeleted(env, document_id);
+        }
+
+        const unit = r.unit;
+        let message;
+        if(finished) message = "All pages processed. Your original file has been deleted.";
+        else if(!r.cards.length) message = `No readable text in ${unit}s ${r.from+1}-${r.end} (images skipped). Click 'Continue' for more.`;
+        else message = `Processed ${unit}s ${r.from+1}-${r.end}. Click 'Continue' for more.`;
+
+        return json({
+          success:true, documentId:document_id, unit,
+          generated: r.cards.length, saved,
+          lastProcessed: r.end, totalPages: r.total,
+          finished, skipped: !r.cards.length,
+          cards: rows.slice(0, 150).map(x => ({id:x.id, front:x.front, back:x.back, method:x.method})),
+          message
+        }, 200, cors);
+      }
+
+      // Progress tracking
+      if(path === "/api/flashcards/progress" && request.method === "POST"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        const {cardId, status} = await request.json();
+        if(!cardId || !["known","again"].includes(status)) return json({error:"bad payload"}, 400, cors);
+        await saveProgress(env, u.user_id, cardId, status);
+        return json({success:true}, 200, cors);
+      }
+
+      // Stats
+      if(path === "/api/flashcards/stats" && request.method === "GET"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        return json({success:true, stats: await stats(env, u.user_id, u.school_name || "")}, 200, cors);
+      }
+
+      // Delete personal card
+      if(path.startsWith("/api/flashcards/") && request.method === "DELETE"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        const id = path.split("/").pop();
+        await env.DB.prepare("DELETE FROM flashcards WHERE id=? AND owner_id=? AND scope='personal'").bind(id, u.user_id).run();
+        return json({success:true}, 200, cors);
+      }
+
+      return json({error:"Endpoint not found", path}, 404, cors);
     }catch(err){
-      return json({error: err.message || String(err)}, 500, cors);
+      console.error("worker error:", err);
+      return json({error:"Internal error", debug:String(err.message||err)}, 500, cors);
     }
   }
 };
-
-async function handleExtract(request, env, cors, ctx){
-  const session = await requireSession(request, env);
-  if(!session) return json({error:"Not authenticated"}, 401, cors);
-
-  const ct = request.headers.get("content-type") || "";
-  if(!ct.includes("multipart/form-data")) return json({error:"Expected multipart/form-data"}, 400, cors);
-
-  const form = await request.formData();
-  const file = form.get("file");
-  if(!file || typeof file === "string") return json({error:"No file uploaded"}, 400, cors);
-  if(file.size > MAX_FILE_BYTES) return json({error:`File too large (max ${MAX_FILE_BYTES/1024/1024}MB)`}, 413, cors);
-
-  const scope   = (form.get("scope")   || "personal").toString();
-  const subject = (form.get("subject") || "").toString().trim();
-  const grade   = parseInt(form.get("grade"), 10);
-  const topic   = (form.get("topic")   || "").toString().trim();
-
-  const buffer = await file.arrayBuffer();
-  const docId  = uuid();
-  const r2Key  = tempKey(scope, session.user_id, docId, file.name);
-
-  if(env.R2){
-    try{
-      await env.R2.put(r2Key, buffer, {
-        httpMetadata:{contentType: file.type || "application/octet-stream"},
-        customMetadata:{uploader: session.user_id, originalName: file.name}
-      });
-    }catch(e){ /* R2 optional */ }
-  }
-
-  let allText = "", warnings = [], format = extOf(file.name), pagesProcessed = 0;
-  let start = 0, skipped = 0;
-  while(true){
-    let r;
-    try{
-      r = await convertToText(buffer, file.name, start, start + MAX_CHUNK);
-    }catch(e){
-      return json({error: e.message, docId, r2Key}, 400, cors);
-    }
-    if(!r || r.total === 0) break;
-    format = r.format || format;
-    const chunkText = prepareText(r.text || "");
-    if(chunkText.length >= MIN_TEXT_CHARS){
-      allText += (allText ? "\n\n" : "") + chunkText;
-    } else {
-      skipped++;
-      if(skipped >= MAX_SKIP_CHUNKS) warnings.push(`Skipped ${skipped} image-only chunk(s) — no embedded text.`);
-    }
-    pagesProcessed = Math.min(start + MAX_CHUNK, r.total);
-    if(pagesProcessed >= r.total) break;
-    start += MAX_CHUNK;
-    if(start > 500) break;
-  }
-
-  if(allText.length < MIN_TEXT_CHARS){
-    return json({
-      error: "No readable text found. If this is a scanned PDF, it cannot be processed (OCR is not enabled).",
-      docId, r2Key, warnings
-    }, 422, cors);
-  }
-
-  const structured = extractStructured(allText);
-  const autoCards  = runPipeline(structured.rest);
-  let all = [...structured.cards, ...autoCards].slice(0, MAX_CARDS_PER_CHUNK + MAX_TAGGED_CARDS);
-
-  const ns = norm(structured.rest);
-  all = validate(all, ns);
-  all = dedupe(all);
-
-  const now = new Date().toISOString();
-  const stmts = [];
-  try{
-    stmts.push(env.DB.prepare(
-      `INSERT INTO documents (id, uploader_id, school_id, scope, r2_key, filename, mime_type,
-                              subject, grade, topic, extraction_status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      docId, session.user_id, session.school_name || null, scope, r2Key,
-      file.name, file.type || "application/octet-stream",
-      subject || null, Number.isFinite(grade) ? grade : null, topic || null,
-      "completed", now
-    ));
-    for(const c of all){
-      stmts.push(env.DB.prepare(
-        `INSERT INTO flashcards (id, document_id, owner_id, school_id, scope, subject, grade,
-                                 topic, front_text, back_text, generation_method, provenance_ref,
-                                 normalized_hash, approval_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        uuid(), docId, session.user_id, session.school_name || null, scope,
-        subject || "General", Number.isFinite(grade) ? grade : 7, topic || "General",
-        c.front, c.back, c.method, c.src || "auto",
-        hash(norm(c.front) + '|' + norm(c.back)), "approved", now
-      ));
-    }
-    if(stmts.length) await env.DB.batch(stmts);
-  }catch(e){
-    return json({error: "DB write failed: " + e.message, docId, cards: all.length}, 500, cors);
-  }
-
-  // Process & Purge: drop raw upload, keep only parsed text + cards
-  if(env.R2 && ctx && typeof ctx.waitUntil === "function"){
-    ctx.waitUntil(env.R2.delete(r2Key).catch(()=>{}));
-  }
-
-  return json({
-    ok: true,
-    docId,
-    format,
-    pagesProcessed,
-    cards: all.length,
-    warnings: [...(structured.warnings||[]), ...warnings],
-    preview: all.slice(0, 5)
-  }, 200, cors);
-}
-
-async function handleListFlashcards(request, env, cors, url){
-  const session = await requireSession(request, env);
-  if(!session) return json({error:"Not authenticated"}, 401, cors);
-
-  const subject = url.searchParams.get("subject");
-  const grade   = parseInt(url.searchParams.get("grade"), 10);
-  const topic   = url.searchParams.get("topic");
-  const scope   = url.searchParams.get("scope");
-  const limit   = Math.min(parseInt(url.searchParams.get("limit") || "50", 10), 200);
-
-  let sql = `SELECT id, subject, grade, topic, front_text, back_text, generation_method, scope
-             FROM flashcards
-             WHERE approval_status='approved'
-               AND (scope='platform' OR (scope='personal' AND owner_id=?)`;
-  const binds = [session.user_id];
-  if(session.school_name){ sql += ` OR (scope='school' AND school_id=?)`; binds.push(session.school_name); }
-  sql += ")";
-  if(subject){ sql += " AND subject=?"; binds.push(subject); }
-  if(Number.isFinite(grade)){ sql += " AND grade=?"; binds.push(grade); }
-  if(topic){ sql += " AND topic=?"; binds.push(topic); }
-  if(scope){ sql += " AND scope=?"; binds.push(scope); }
-  sql += " ORDER BY created_at DESC LIMIT ?";
-  binds.push(limit);
-
-  try{
-    const {results} = await env.DB.prepare(sql).bind(...binds).all();
-    return json({cards: results || []}, 200, cors);
-  }catch(e){
-    return json({error: "DB read failed: " + e.message}, 500, cors);
-  }
-}
-
-async function handleGenerate(request, env, cors){
-  const session = await requireSession(request, env);
-  if(!session) return json({error:"Not authenticated"}, 401, cors);
-
-  let body = {};
-  try{ body = await request.json(); }catch(e){ return json({error:"Invalid JSON body"}, 400, cors); }
-
-  const grade = parseInt(body.grade, 10);
-  if(!Number.isFinite(grade) || grade<1 || grade>12) return json({error:"grade must be 1-12"}, 400, cors);
-  const count = Math.min(Math.max(parseInt(body.count || "12", 10), 1), 50);
-
-  const cards = generateAlgorithmic(grade, count);
-  const now = new Date().toISOString();
-  const stmts = cards.map(c => env.DB.prepare(
-    `INSERT INTO flashcards (id, document_id, owner_id, school_id, scope, subject, grade,
-                             topic, front_text, back_text, generation_method, provenance_ref,
-                             normalized_hash, approval_status, created_at)
-     VALUES (?, NULL, ?, ?, 'personal', 'Mathematics', ?, 'Algorithmic',
-             ?, ?, 'algorithmic', 'template', ?, 'approved', ?)`
-  ).bind(
-    uuid(), session.user_id, session.school_name || null, grade,
-    c.front, c.back, hash(norm(c.front)+'|'+norm(c.back)), now
-  ));
-  try{
-    if(stmts.length) await env.DB.batch(stmts);
-  }catch(e){ return json({error:"DB write failed: "+e.message}, 500, cors); }
-
-  return json({cards, count: cards.length}, 200, cors);
-}
