@@ -1,37 +1,34 @@
 // ============================================================
-// PEER-2-Peer PRO | Flashcard Worker — FINAL v6 (FIXED)
-// 7-method pipeline, chunking, Process & Purge
-// Endpoints match frontend exactly
+// PEER-2-Peer PRO | Flashcard Worker — 7-Method Pipeline
+// Parses [DEF:], [LIST:], [RULE:], [FORMULA:], [VARS:], etc.
+// Generates flashcards AND practice questions from documents
 // ============================================================
+
+const ALLOWED = new Set([
+  "https://peer-2-peer.co.za","https://www.peer-2-peer.co.za",
+  "https://ssfdffd.github.io","http://localhost:5500","http://127.0.0.1:5500"
+]);
+
 const MAX_CHUNK = 18;
 const MAX_FILE_BYTES = 12 * 1024 * 1024;
 const MIN_TEXT_CHARS = 80;
 const MAX_SKIP_CHUNKS = 3;
 const TXT_PAGE_CHARS = 3000;
 const DOCX_PARAS_PER_PAGE = 25;
-const MAX_CARDS_PER_CHUNK = 150;
-const MAX_TAGGED_CARDS = 400;
-const FORMULA_CARDS_PER_RULE = 12;
 
-const ALLOWED = new Set([
-  "https://peer-2-peer.co.za","https://www.peer-2-peer.co.za",
-  "https://flashcards.peer-2-peer.co.za","https://ssfdffd.github.io",
-  "http://localhost:5500","http://127.0.0.1:5500",
-  "http://localhost:3000","http://127.0.0.1:3000"
-]);
+// Every approved card is searchable; only grade, subject and topic narrow the results.
+const VISIBLE = `approval_status='approved'`;
 
-// ---------- utils ----------
-function corsHeaders(request){
+function cors(request){
   const o = request.headers.get("Origin");
   const h = {"Access-Control-Allow-Methods":"GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers":"Content-Type, Authorization, X-Session-Email, X-Session-Id",
+    "Access-Control-Allow-Headers":"Content-Type, X-Session-Email, X-Session-Id",
     "Access-Control-Max-Age":"86400","Vary":"Origin"};
   if(o && ALLOWED.has(o)) h["Access-Control-Allow-Origin"]=o;
   return h;
 }
-const json = (d,s,c)=> new Response(JSON.stringify(d),
-  {status:s||200, headers:{...c,"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"}});
-function uuid(){ return crypto.randomUUID ? crypto.randomUUID() : 'fc-'+Date.now().toString(36)+Math.random().toString(36).slice(2,10); }
+const json = (d,s,c) => new Response(JSON.stringify(d), {status:s, headers:{...c,"Content-Type":"application/json"}});
+const uuid = () => crypto.randomUUID ? crypto.randomUUID() : 'fc-'+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
 const extOf = n => ((String(n||"").split('.').pop())||'bin').toLowerCase();
 const tempKey = (scope,uid,id,name) => `flashcards/temp/${scope}/${uid}/${id}.${extOf(name)}`;
 
@@ -41,7 +38,7 @@ async function requireSession(request, env){
   if(!email||!Number.isFinite(sid)) return null;
   try{
     return await env.DB.prepare(`
-      SELECT u.id AS user_id, u.email, u.user_type, u.unique_id, s.id AS session_id,
+      SELECT u.id AS user_id, u.email, u.user_type, u.unique_id,
              (SELECT school_name FROM students WHERE user_id=u.id) AS school_name
       FROM user_sessions s JOIN users u ON u.id=s.user_id
       WHERE s.id=? AND s.logout_time IS NULL AND LOWER(u.email)=? LIMIT 1`)
@@ -49,7 +46,7 @@ async function requireSession(request, env){
   }catch(e){ return null; }
 }
 
-// ---------- binary helpers ----------
+// ---------- Binary helpers ----------
 function latin1(bytes){
   let out=''; const step=0x8000;
   for(let i=0;i<bytes.length;i+=step) out+=String.fromCharCode.apply(null, bytes.subarray(i,i+step));
@@ -119,9 +116,10 @@ async function docxParagraphs(buffer, d, idx){
 
 // ---------- PPTX extractor ----------
 async function extractPptxText(buffer, d, idx, start, end){
+  const num = k => parseInt(k.match(/\d+/)[0], 10);
   const keys = Object.keys(idx)
     .filter(k => /^ppt\/slides\/slide\d+\.xml$/.test(k))
-    .sort((a,b) => parseInt(a.match(/\d+/)[0]) - parseInt(b.match(/\d+/)[0]));
+    .sort((a,b) => num(a) - num(b));
   const slides = [];
   for(const k of keys.slice(start, end)){
     const xml = utf8(await zipRead(d, idx[k]));
@@ -149,265 +147,24 @@ async function extractPptxText(buffer, d, idx, start, end){
 }
 
 // ---------- PDF extractor ----------
-function balanced(str){
-  let depth=0;
-  for(let i=0;i<str.length-1;i++){
-    const two=str[i]+str[i+1];
-    if(two==='<<'){depth++;i++;}
-    else if(two==='>>'){depth--;i++;if(depth===0) return str.slice(0,i+1);}
-  }
-  return str;
-}
-function dictVal(objs, text, key){
-  const i=text.indexOf('/'+key); if(i<0) return null;
-  const rest=text.slice(i+key.length+1).trimStart();
-  if(rest.startsWith('<<')) return balanced(rest);
-  const m=rest.match(/^(\d+)\s+\d+\s+R/);
-  if(m && objs[+m[1]]) return objs[+m[1]].dict;
-  return null;
-}
-const refsIn = s => [...s.matchAll(/(\d+)\s+\d+\s+R\b/g)].map(m=>+m[1]);
-
-async function loadPdf(buffer){
-  const mm = memoFor(buffer);
-  if(mm.pdf) return mm.pdf;
-  const d = new Uint8Array(buffer), s = latin1(d), objs = {};
-  if(s.includes('/Encrypt')) throw new Error("This PDF is password-protected. Remove the password and re-upload.");
-  const re = /(\d+)\s+(\d+)\s+obj\b/g; let m;
-  while((m = re.exec(s))){
-    const num = +m[1], from = re.lastIndex, end = s.indexOf('endobj', from);
-    if(end < 0) break;
-    let dict = s.slice(from, end), ds = -1, de = -1;
-    const si = s.indexOf('stream', from);
-    if(si >= 0 && si < end){
-      const head = s.slice(from, si);
-      if(/>>\s*$/.test(head)){
-        dict = head;
-        ds = si + 6;
-        if(s.charCodeAt(ds)===13) ds++;
-        if(s.charCodeAt(ds)===10) ds++;
-        de = s.lastIndexOf('endstream', end);
-        if(de < ds){ ds=-1; de=-1; }
-        else { if(s.charCodeAt(de-1)===10) de--; if(s.charCodeAt(de-1)===13) de--; }
-      }
-    }
-    objs[num] = {dict, ds, de};
-    re.lastIndex = end + 6;
-  }
-  const pdf = {d, objs, pages:[], cmaps:{}};
-  for(const k of Object.keys(objs)){
-    const o = objs[k];
-    if(o.ds >= 0 && /\/Type\s*\/ObjStm/.test(o.dict)){
-      const raw = await inflateSafe(d.subarray(o.ds,o.de), 'deflate'); if(!raw) continue;
-      const t = latin1(raw);
-      const n = +((o.dict.match(/\/N\s+(\d+)/)||[])[1]||0), first = +((o.dict.match(/\/First\s+(\d+)/)||[])[1]||0);
-      const nums = (t.slice(0,first).match(/\d+/g)||[]).map(Number);
-      for(let i=0;i<n;i++){
-        const on = nums[2*i], off = nums[2*i+1];
-        if(on===undefined || off===undefined) break;
-        const nxt = (i+1<n && nums[2*i+3]!==undefined) ? nums[2*i+3] : t.length-first;
-        if(!objs[on]) objs[on] = {dict:t.slice(first+off, first+nxt), ds:-1, de:-1};
-      }
-    }
-  }
-  let root = null;
-  for(const k in objs){
-    const dc = objs[k].dict;
-    if(/\/Type\s*\/Pages\b/.test(dc) && !/\/Parent\b/.test(dc)){ root = +k; break; }
-  }
-  const seen = new Set();
-  const walk = num => {
-    const o = objs[num]; if(!o || seen.has(num)) return; seen.add(num);
-    if(/\/Type\s*\/Pages\b/.test(o.dict)){
-      const km = o.dict.match(/\/Kids\s*\[([^\]]*)\]/);
-      if(km) refsIn(km[1]).forEach(walk);
-    } else if(/\/Type\s*\/Page\b/.test(o.dict)) pdf.pages.push(num);
-  };
-  if(root!==null) walk(root);
-  if(!pdf.pages.length){
-    pdf.pages = Object.keys(objs).filter(k=>/\/Type\s*\/Page\b/.test(objs[k].dict)).map(Number).sort((a,b)=>a-b);
-  }
-  if(!pdf.pages.length) throw new Error("Couldn't read this PDF's pages. Export it again, or upload DOCX/PPTX/TXT.");
-  return (mm.pdf = pdf);
-}
-
-function a85decode(bytes){
-  let str = latin1(bytes).replace(/\s+/g,'');
-  str = str.replace(/^<~/,'').replace(/~>.*$/,'');
-  const out = []; let grp = [];
-  for(const ch of str){
-    if(ch==='z' && !grp.length){ out.push(0,0,0,0); continue; }
-    const v = ch.charCodeAt(0)-33; if(v<0 || v>84) continue;
-    grp.push(v);
-    if(grp.length===5){ let n=0; for(const g of grp) n=n*85+g; out.push((n>>>24)&255,(n>>>16)&255,(n>>>8)&255,n&255); grp=[]; }
-  }
-  if(grp.length>1){ const k=grp.length; while(grp.length<5) grp.push(84); let n=0; for(const g of grp) n=n*85+g; const b=[(n>>>24)&255,(n>>>16)&255,(n>>>8)&255,n&255]; out.push(...b.slice(0,k-1)); }
-  return new Uint8Array(out);
-}
-function ahexdecode(bytes){
-  const h = latin1(bytes).replace(/>.*$/s,'').replace(/[^0-9A-Fa-f]/g,'');
-  const out = new Uint8Array(Math.ceil(h.length/2));
-  for(let i=0;i<out.length;i++) out[i] = parseInt(h.substr(i*2,2).padEnd(2,'0'),16);
-  return out;
-}
-async function pdfStream(pdf, o){
-  let b = pdf.d.subarray(o.ds, o.de);
-  const fm = o.dict.match(/\/Filter\s*(\[[^\]]*\]|\/\w+)/);
-  if(!fm) return b;
-  const chain = fm[1].match(/\/\w+/g).map(x=>x.slice(1));
-  const ok = new Set(['FlateDecode','Fl','ASCII85Decode','A85','ASCIIHexDecode','AHx']);
-  if(!chain.every(f=>ok.has(f))) return null;
-  for(const f of chain){
-    if(f==='FlateDecode' || f==='Fl') b = await inflateSafe(b,'deflate');
-    else if(f==='ASCII85Decode' || f==='A85') b = a85decode(b);
-    else b = ahexdecode(b);
-    if(!b) return null;
-  }
-  return b;
-}
-function pageContents(objs, num){
-  const dc = objs[num].dict, i = dc.indexOf('/Contents'); if(i<0) return [];
-  const rest = dc.slice(i+9).trimStart();
-  if(rest[0]==='[') return refsIn(rest.slice(0, rest.indexOf(']')+1));
-  const m = rest.match(/^(\d+)\s+\d+\s+R/); if(!m) return [];
-  const t = objs[+m[1]];
-  if(t && t.ds<0 && /^\s*\[/.test(t.dict)) return refsIn(t.dict);
-  return [+m[1]];
-}
-function pageFonts(objs, num){
-  let n = num, guard = 0;
-  while(n && guard++ < 10){
-    const o = objs[n]; if(!o) break;
-    const res = dictVal(objs, o.dict, 'Resources');
-    if(res){
-      const fd = dictVal(objs, res, 'Font'), map = {};
-      if(fd) for(const m of fd.matchAll(/\/([^\s\/<>\[\]()]+)\s+(\d+)\s+\d+\s+R/g)) map[m[1]] = +m[2];
-      return map;
-    }
-    const p = o.dict.match(/\/Parent\s+(\d+)\s+\d+\s+R/); n = p ? +p[1] : 0;
-  }
-  return {};
-}
-function hexUni(h){
-  h = h.replace(/\s+/g,'');
-  if(h.length <= 2) return String.fromCharCode(parseInt(h,16));
-  let s=''; for(let i=0;i+3<h.length;i+=4) s += String.fromCharCode(parseInt(h.substr(i,4),16));
-  return s;
-}
-function parseCMap(t){
-  const map = new Map(); let width = 1;
-  const cs = t.match(/begincodespacerange\s*<([0-9A-Fa-f]+)>/); if(cs) width = Math.max(1, cs[1].length/2);
-  for(const b of t.matchAll(/beginbfchar([\s\S]*?)endbfchar/g))
-    for(const m of b[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f\s]+)>/g)) map.set(parseInt(m[1],16), hexUni(m[2]));
-  for(const b of t.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)){
-    for(const m of b[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f\s]+)>|\[([^\]]*)\])/g)){
-      const lo = parseInt(m[1],16), hi = Math.min(parseInt(m[2],16), lo+0xFFFF);
-      if(m[3]!==undefined){
-        const base = hexUni(m[3]), last = base.charCodeAt(base.length-1);
-        for(let c=lo;c<=hi;c++) map.set(c, base.slice(0,-1)+String.fromCharCode(last+(c-lo)));
-      } else {
-        const arr = [...m[4].matchAll(/<([0-9A-Fa-f\s]+)>/g)].map(x=>hexUni(x[1]));
-        for(let c=lo;c<=hi && c-lo<arr.length;c++) map.set(c, arr[c-lo]);
-      }
-    }
-  }
-  return {map, width};
-}
-async function getCMap(pdf, fontNum){
-  if(pdf.cmaps[fontNum] !== undefined) return pdf.cmaps[fontNum];
-  let cm = null; const f = pdf.objs[fontNum];
-  if(f){
-    const m = f.dict.match(/\/ToUnicode\s+(\d+)\s+\d+\s+R/);
-    if(m){
-      const o = pdf.objs[+m[1]];
-      if(o && o.ds>=0){ const b = await pdfStream(pdf,o); if(b) cm = parseCMap(latin1(b)); }
-    }
-  }
-  return (pdf.cmaps[fontNum] = cm);
-}
-function unescapePdf(s){
-  return s.replace(/\\(\r\n|\r|\n)|\\([nrtbf()\\])|\\([0-7]{1,3})/g,(m,a,b,c)=>{
-    if(a!==undefined) return '';
-    if(b) return ({n:'\n',r:'\r',t:'\t',b:'\b',f:'\f','(':'(',')':')','\\':'\\'})[b];
-    return String.fromCharCode(parseInt(c,8)&255);
-  });
-}
-function hexToRaw(h){
-  h = h.replace(/\s+/g,''); if(h.length%2) h += '0';
-  let s=''; for(let i=0;i<h.length;i+=2) s += String.fromCharCode(parseInt(h.substr(i,2),16));
-  return s;
-}
-function decodeShow(raw, cm){
-  if(!cm) return raw.replace(/[\x00-\x08\x0b-\x1f]/g,'');
-  let out=''; const w = cm.width;
-  if(w===2){
-    for(let i=0;i+1<raw.length;i+=2){ const u = cm.map.get((raw.charCodeAt(i)<<8)|raw.charCodeAt(i+1)); if(u!==undefined) out += u; }
-  } else {
-    for(let i=0;i<raw.length;i++){ const u = cm.map.get(raw.charCodeAt(i)); out += (u!==undefined ? u : ''); }
-  }
-  return out;
-}
-function reflow(lines){
-  const out=[];
-  for(const ln of lines){
-    const prev = out[out.length-1];
-    const isBullet = /^([•\-*▪●○]|\d+[.)])\s/.test(ln);
-    const isTag = /^\[/.test(ln) || (prev && /\]$/.test(prev));
-    if(prev && !isBullet && !isTag && prev.length>=50 && !/[.!?:]$/.test(prev)){
-      out[out.length-1] = /-$/.test(prev) ? prev.slice(0,-1)+ln : prev+' '+ln;
-    } else out.push(ln);
-  }
-  return out;
-}
-async function pdfPageText(pdf, num){
-  const fonts = pageFonts(pdf.objs, num);
-  let content = '';
-  for(const cn of pageContents(pdf.objs, num)){
-    const o = pdf.objs[cn]; if(!o || o.ds<0) continue;
-    const b = await pdfStream(pdf, o); if(b) content += latin1(b) + '\n';
-  }
-  if(!content) return '';
-  const re = /\((?:\\[\s\S]|[^\\()])*\)|<[0-9A-Fa-f\s]*>|\[|\]|\/[^\s\/\[\]()<>]*|[-+]?(?:\d+\.?\d*|\.\d+)|[A-Za-z'"*]+/g;
-  let out='', ops=[], arr=null, cm=null, lastY=null, m;
-  while((m = re.exec(content))){
-    const t = m[0], c = t[0];
-    if(c==='(') (arr||ops).push({s:unescapePdf(t.slice(1,-1))});
-    else if(c==='<') (arr||ops).push({s:hexToRaw(t.slice(1,-1))});
-    else if(c==='[') arr = [];
-    else if(c===']'){ if(arr){ ops.push({a:arr}); arr=null; } }
-    else if(c==='/') ops.push({n:t.slice(1)});
-    else if(/^[-+.\d]/.test(c)) (arr||ops).push({x:parseFloat(t)});
-    else {
-      switch(t){
-        case 'Tf': { const nm = ops.find(o=>o.n!==undefined); cm = (nm && fonts[nm.n]) ? await getCMap(pdf, fonts[nm.n]) : null; break; }
-        case 'Tj': case "'": case '"': {
-          if(t!=='Tj') out += '\n';
-          const s = [...ops].reverse().find(o=>o.s!==undefined); if(s) out += decodeShow(s.s, cm); break; }
-        case 'TJ': {
-          const a = ops.find(o=>o.a);
-          if(a) for(const it of a.a){ if(it.s!==undefined) out += decodeShow(it.s, cm); else if(it.x < -200) out += ' '; }
-          break; }
-        case 'Td': case 'TD': { const n = ops.filter(o=>o.x!==undefined); if(n.length>=2) out += (Math.abs(n[1].x)>0.5 ? '\n' : ' '); break; }
-        case 'T*': out += '\n'; break;
-        case 'Tm': { const n = ops.filter(o=>o.x!==undefined); if(n.length>=6){ const y=n[5].x; out += (lastY!==null && Math.abs(y-lastY)<1) ? ' ' : '\n'; lastY=y; } break; }
-        case 'ET': out += '\n'; break;
-        case 'ID': { const e = content.indexOf('EI', re.lastIndex); re.lastIndex = e<0 ? content.length : e+2; break; }
-      }
-      ops = [];
-    }
-  }
-  const lines = out.split('\n').map(l=>l.replace(/\s+/g,' ').trim()).filter(Boolean);
-  const text = reflow(lines).join('\n');
-  const letters = (text.match(/[A-Za-z]/g)||[]).length, nonSpace = text.replace(/\s/g,'').length;
-  if(!nonSpace || letters < nonSpace*0.4) return '';
-  return text;
-}
 async function extractPdfText(buffer, start, end){
-  const pdf = await loadPdf(buffer), total = pdf.pages.length, parts = [];
-  for(let i=start;i<Math.min(end,total);i++){
-    try{ const t = await pdfPageText(pdf, pdf.pages[i]); if(t) parts.push(t); }catch(e){}
+  const s = latin1(new Uint8Array(buffer));
+  const unesc = t => t.slice(1,-1).replace(/\\([nrt])/g,' ').replace(/\\([0-7]{1,3})/g,(m,o)=>String.fromCharCode(parseInt(o,8))).replace(/\\(.)/g,'$1');
+  const token = /\[((?:\((?:\\.|[^\\)])*\)|[^\]])*)\]\s*TJ|(\((?:\\.|[^\\)])*\))\s*(?:Tj|')|-?[\d.]+\s+(-?[\d.]+)\s+T[dD]|T\*|ET/g;
+  let out = '';
+  for(const st of s.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)){
+    const raw = Uint8Array.from(st[1], ch => ch.charCodeAt(0));
+    const inflated = await inflateSafe(raw, 'deflate');
+    const body = inflated ? latin1(inflated) : st[1];
+    for(const m of body.matchAll(token)){
+      if(m[1] !== undefined) out += (m[1].match(/\((?:\\.|[^\\)])*\)/g) || []).map(unesc).join('');
+      else if(m[2]) out += unesc(m[2]);
+      else if(m[3] !== undefined && Number(m[3]) === 0) out += ' ';
+      else out += '\n';
+    }
   }
-  return { text: parts.join('\n\n'), total, unit:'page' };
+  out = out.replace(/[ \t]+/g,' ').replace(/\n\s*\n+/g,'\n').trim();
+  return { text: out.slice(start*TXT_PAGE_CHARS, end*TXT_PAGE_CHARS), total: Math.max(1, Math.ceil(out.length/TXT_PAGE_CHARS)), unit:'page' };
 }
 
 // ---------- Single converter dispatcher ----------
@@ -468,293 +225,9 @@ function prepareText(text){
 }
 
 // ============================================================
-// MATH CORE — recursive-descent parser (no eval / Function)
+// 7-METHOD PIPELINE
 // ============================================================
-const MATH_FN = {
-  sqrt:Math.sqrt, abs:Math.abs, floor:Math.floor, ceil:Math.ceil,
-  round:(x,n=0)=>{const f=Math.pow(10,n);return Math.round(x*f)/f;},
-  sin:x=>Math.sin(x*Math.PI/180), cos:x=>Math.cos(x*Math.PI/180), tan:x=>Math.tan(x*Math.PI/180),
-  log:Math.log10, ln:Math.log, min:Math.min, max:Math.max, pow:Math.pow
-};
-const MATH_CONST = { pi:Math.PI, e:Math.E };
-const own = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
 
-function normMathSrc(src){
-  return String(src)
-    .replace(/[×·⋅]/g,'*').replace(/÷/g,'/').replace(/[−–—]/g,'-')
-    .replace(/²/g,'^2').replace(/³/g,'^3').replace(/π/g,'pi')
-    .replace(/√\s*\(/g,'sqrt(').replace(/≤/g,'<=').replace(/≥/g,'>=').replace(/≠/g,'!=');
-}
-function tokenizeMath(src){
-  const s = normMathSrc(src);
-  if(s.length > 400) throw new Error("expression too long");
-  const toks = [];
-  const re = /\s*(?:(\d+\.?\d*|\.\d+)|([A-Za-z_][A-Za-z_0-9]*)|(<=|>=|==|!=|[-+*\/^%(),<>=]))/y;
-  re.lastIndex = 0;
-  while(re.lastIndex < s.length){
-    const start = re.lastIndex, m = re.exec(s);
-    if(!m){ if(!s.slice(start).trim()) break; throw new Error("unexpected character in '"+s.slice(start,start+6)+"'"); }
-    if(m[1]!==undefined) toks.push({t:'n',v:parseFloat(m[1])});
-    else if(m[2]!==undefined) toks.push({t:'i',v:m[2]});
-    else toks.push({t:'o',v:m[3]});
-  }
-  return toks;
-}
-function compileMath(src, known){
-  const toks = tokenizeMath(src);
-  if(!toks.length) throw new Error("empty expression");
-  let p = 0, depth = 0;
-  const isOp = v => toks[p] && toks[p].t==='o' && toks[p].v===v;
-  const EPS = 1e-9;
-
-  function cmp(){
-    const l = add(); const t = toks[p];
-    if(t && t.t==='o' && ['<','>','<=','>=','==','=','!='].includes(t.v)){
-      p++; const r = add(), op = t.v;
-      return s => { const a=l(s), b=r(s), eq=Math.abs(a-b)<EPS*Math.max(1,Math.abs(a),Math.abs(b));
-        switch(op){ case '<':return (a<b&&!eq)?1:0; case '>':return (a>b&&!eq)?1:0; case '<=':return (a<b||eq)?1:0;
-                    case '>=':return (a>b||eq)?1:0; case '!=':return eq?0:1; default:return eq?1:0; } };
-    }
-    return l;
-  }
-  function add(){
-    let l = term();
-    while(isOp('+') || isOp('-')){
-      const op = toks[p++].v, r = term(), L = l;
-      l = op==='+' ? s=>L(s)+r(s) : s=>L(s)-r(s);
-    }
-    return l;
-  }
-  function term(){
-    let l = unary();
-    for(;;){
-      if(isOp('*') || isOp('/') || isOp('%')){
-        const op = toks[p++].v, r = unary(), L = l;
-        l = op==='*' ? s=>L(s)*r(s) : op==='/' ? s=>L(s)/r(s) : s=>L(s)%r(s);
-      } else if(toks[p] && (toks[p].t==='i' || (toks[p].t==='o' && toks[p].v==='('))){
-        const r = unary(), L = l; l = s=>L(s)*r(s);
-      } else break;
-    }
-    return l;
-  }
-  function unary(){
-    if(isOp('-')){ p++; const x = unary(); return s=>-x(s); }
-    if(isOp('+')){ p++; return unary(); }
-    return pow();
-  }
-  function pow(){
-    const b = primary();
-    if(isOp('^')){ p++; const e = unary(); return s=>Math.pow(b(s), e(s)); }
-    return b;
-  }
-  function primary(){
-    const t = toks[p++];
-    if(!t) throw new Error("expression ends unexpectedly");
-    if(t.t==='n'){ const v=t.v; return ()=>v; }
-    if(t.t==='i'){
-      const name = t.v;
-      if(isOp('(') && own(MATH_FN,name) && !(known && known.has(name))){
-        p++; const args=[];
-        if(!isOp(')')){ do{ args.push(cmp()); if(isOp(',')){p++;continue;} break; }while(true); }
-        if(!isOp(')')) throw new Error("missing ) after "+name);
-        p++; const f = MATH_FN[name];
-        return s=>f(...args.map(a=>a(s)));
-      }
-      if(known && !known.has(name) && !own(MATH_CONST,name)) throw new Error("unknown variable '"+name+"'");
-      return s => own(s,name) ? s[name] : (own(MATH_CONST,name) ? MATH_CONST[name] : NaN);
-    }
-    if(t.t==='o' && t.v==='('){
-      if(++depth > 40) throw new Error("too many nested brackets");
-      const e = cmp(); if(!isOp(')')) throw new Error("missing )"); p++; depth--; return e;
-    }
-    throw new Error("unexpected '"+t.v+"'");
-  }
-  const fn = cmp();
-  if(p < toks.length) throw new Error("unexpected '"+toks[p].v+"'");
-  return fn;
-}
-
-// ---------- Human-readable maths ----------
-const SUP = {'0':'⁰','1':'¹','2':'²','3':'³','4':'⁴','5':'⁵','6':'⁶','7':'⁷','8':'⁸','9':'⁹','-':'⁻'};
-function formatMath(s){
-  if(s==null) return "";
-  let t = String(s);
-  t = t.replace(/sqrt\s*\(([^()]*)\)/gi,(m,a)=>/^[\w.]+$/.test(a.trim()) ? '√'+a.trim() : '√('+a.trim()+')');
-  t = t.replace(/\bpi\b/gi,'π');
-  t = t.replace(/\^\s*\(\s*(-?\d+)\s*\)/g,(m,d)=>[...d].map(c=>SUP[c]||c).join(''));
-  t = t.replace(/\^\s*(-?\d+)/g,(m,d)=>[...d].map(c=>SUP[c]||c).join(''));
-  t = t.replace(/<=/g,'≤').replace(/>=/g,'≥').replace(/!=/g,'≠');
-  t = t.replace(/(\d+)\/(\d+)/g,'$1\u2044$2');
-  t = t.replace(/\s*\*\s*/g,' × ').replace(/\s*\/\s*/g,' ÷ ');
-  t = t.replace(/(\S)\s+-\s+(\S)/g,'$1 − $2');
-  t = t.replace(/\u2044/g,'/');
-  return t.replace(/\s{2,}/g,' ').trim();
-}
-const fmtUnit = u => String(u||'').replace(/\^2/g,'²').replace(/\^3/g,'³').trim();
-function fmtNum(n){
-  const r = Math.round(n*100)/100;
-  const s = String(Math.abs(r) < 1e-9 ? 0 : Math.abs(r));
-  return (r < 0 ? '−' : '') + s;
-}
-const isNice = n => Number.isFinite(n) && Math.abs(n) < 1e9 && Math.abs(n*100 - Math.round(n*100)) < 1e-7;
-const joinAnd = a => a.length<2 ? (a[0]||'') : a.slice(0,-1).join(', ')+' and '+a[a.length-1];
-const gcd = (a,b)=>{ a=Math.abs(a); b=Math.abs(b); while(b){ [a,b]=[b,a%b]; } return a||1; };
-function toFraction(x){
-  for(let d=1; d<=1000; d++){ const n=Math.round(x*d); if(Math.abs(n/d - x) < 1e-9) return [n,d]; }
-  return [null,null];
-}
-
-// ============================================================
-// METHOD 6 — Formula Engine
-// ============================================================
-function parseVarsTag(s){
-  const vars = [];
-  const re = /([A-Za-z_]\w*)\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*(?:,\s*([^)]*))?\)/g;
-  for(const m of s.matchAll(re)){
-    let min=parseFloat(m[2]), max=parseFloat(m[3]);
-    if(min>max) [min,max]=[max,min];
-    vars.push({name:m[1], min, max, unit:(m[4]||'').trim(), dec:/\./.test(m[2]+m[3])});
-  }
-  return vars;
-}
-function topLevelSplit(s, ch){
-  let depth=0, idx=-1;
-  for(let i=0;i<s.length;i++){ const c=s[i]; if(c==='(')depth++; else if(c===')')depth--; else if(c===ch && depth===0) idx=i; }
-  return idx;
-}
-function splitConstraints(s){
-  return String(s||'').split(/\s*(?:,|&&|\band\b)\s*/i).map(x=>x.trim()).filter(Boolean);
-}
-function parseTemplate(tags, warnings){
-  const label = (tags.RULE||'').trim() || 'Formula';
-  const type = (tags.TYPE||'standard').trim().toLowerCase();
-  const fail = msg => { warnings.push(`Rule "${label}" skipped: ${msg}`); return null; };
-  if(!tags.FORMULA) return fail("missing [FORMULA: ...]");
-  const vars = parseVarsTag(tags.VARS||'');
-  if(!vars.length) return fail("missing or invalid [VARS: ...] — write it like  m(2,50,kg), a(1,20,m/s²)");
-  const known = new Set(vars.map(v=>v.name));
-  const solveFor = (tags.SOLVE_FOR||'').split(',').map(s=>s.trim()).filter(Boolean);
-  const tpl = { rule:label, type, vars, unit:(tags.UNIT||'').trim(), constraints:[], formulaText:tags.FORMULA };
-  try{
-    if(type==='calculus_deriv'){
-      if(!known.has('a') || !known.has('n')) return fail("calculus_deriv needs [VARS: a(..), n(..)]");
-      return tpl;
-    }
-    let expr = tags.FORMULA, resultName = null;
-    const em = expr.match(/^\s*([A-Za-z_]\w*)\s*=\s*([^=<>!].*)$/);
-    if(em){ resultName = em[1]; expr = em[2]; }
-    else if(/=/.test(expr)) return fail("write the formula as  F = m * a  or as a plain expression");
-    if(!resultName) resultName = solveFor.find(s=>!known.has(s)) || 'result';
-    if(known.has(resultName)) return fail(`"${resultName}" is both the answer and a variable`);
-    tpl.resultName = resultName;
-    tpl.expr = expr;
-    tpl.fn = compileMath(expr, known);
-    tpl.targets = type==='fraction' ? [resultName] : solveFor.filter(s=>s===resultName || known.has(s));
-    if(!tpl.targets.length) tpl.targets = [resultName];
-    if(type==='fraction' && tags.RESULT){
-      const r = tags.RESULT, i = topLevelSplit(r,'/');
-      tpl.frac = i>0 ? { num:compileMath(r.slice(0,i),known), den:compileMath(r.slice(i+1),known) }
-                     : { single:compileMath(r,known) };
-    }
-    const cknown = new Set([...known, resultName]);
-    for(const c of splitConstraints(tags.CONSTRAINT)) tpl.constraints.push(compileMath(c, cknown));
-    return tpl;
-  }catch(e){ return fail(e.message); }
-}
-function randVal(v){
-  if(!v.dec) return v.min + Math.floor(Math.random()*(v.max-v.min+1));
-  return Math.round((v.min + Math.random()*(v.max-v.min))*10)/10;
-}
-function constraintsOk(tpl, scope){ try{ return tpl.constraints.every(c=>c(scope)); }catch(e){ return false; } }
-function uniqueSolution(fn, vals, target, tv, R){
-  const step = tv.dec ? 0.1 : 1, n = Math.round((tv.max-tv.min)/step)+1;
-  if(n > 5000) return true;
-  const tol = 1e-9*Math.max(1,Math.abs(R)); let hits = 0;
-  for(let i=0;i<n;i++){
-    const v = Math.round((tv.min+i*step)*1000)/1000;
-    const r = fn({...vals,[target]:v});
-    if(Number.isFinite(r) && Math.abs(r-R)<=tol && ++hits>1) return false;
-  }
-  return hits===1;
-}
-function substituteVars(expr, vals){
-  return expr.replace(/\b[A-Za-z_]\w*\b/g, id => (id in vals) ? (vals[id]<0 ? `(${fmtNum(vals[id])})` : String(vals[id])) : id)
-             .replace(/\((\d+(?:\.\d+)?(?:\/\d+)?)\)/g,'$1');
-}
-function tagged(front, back, src, method){
-  return { front, back, method, src, exact:true, skipFuzzy:(method==='formula') };
-}
-function derivCard(tpl){
-  const va = tpl.vars.find(v=>v.name==='a'), vn = tpl.vars.find(v=>v.name==='n');
-  const a = randVal(va), n = randVal(vn);
-  if(!Number.isInteger(a) || !Number.isInteger(n) || n<1 || a===0) return null;
-  const coef = a*n, exp = n-1;
-  const x0 = 1.7, f = x=>a*Math.pow(x,n), h = 1e-5;
-  const numeric = (f(x0+h)-f(x0-h))/(2*h), analytic = coef*Math.pow(x0,exp);
-  if(Math.abs(numeric-analytic) > 1e-3*Math.max(1,Math.abs(analytic))) return null;
-  const y = `${a===1?'':a}x${n===1?'':'^'+n}`;
-  const back = n===1 ? `y' = ${a}` : exp===1 ? `y' = ${coef}x` : `y' = ${coef}x^${exp}`;
-  return tagged(`${tpl.rule}: Differentiate y = ${formatMath(y)}`, formatMath(back), 'Rule: '+tpl.rule, 'formula');
-}
-function fractionCard(tpl){
-  const vals = {}; tpl.vars.forEach(v=>vals[v.name]=randVal(v));
-  const R = tpl.fn(vals); if(!Number.isFinite(R)) return null;
-  if(!constraintsOk(tpl, {...vals,[tpl.resultName]:R})) return null;
-  let num, den;
-  if(tpl.frac && tpl.frac.num){
-    num = tpl.frac.num(vals); den = tpl.frac.den(vals);
-    if(!Number.isInteger(num) || !Number.isInteger(den) || den===0) return null;
-    if(Math.abs(num/den - R) > 1e-9*Math.max(1,Math.abs(R))) return null;
-  } else {
-    const v = tpl.frac && tpl.frac.single ? tpl.frac.single(vals) : R;
-    if(tpl.frac && tpl.frac.single && Math.abs(v-R)>1e-9*Math.max(1,Math.abs(R))) return null;
-    if(Number.isInteger(v)){ num=v; den=1; } else { [num,den]=toFraction(v); if(!den) return null; }
-  }
-  const g = gcd(num,den); num/=g; den/=g; if(den<0){ num=-num; den=-den; }
-  const back = den===1 ? fmtNum(num) : `${num<0?'−':''}${Math.abs(num)}/${den}`;
-  return tagged(`${tpl.rule}: Calculate ${formatMath(substituteVars(tpl.expr, vals))}`, back, 'Rule: '+tpl.rule, 'formula');
-}
-function formulaCard(tpl, relaxed){
-  const vals = {}; tpl.vars.forEach(v=>vals[v.name]=randVal(v));
-  const R = tpl.fn(vals); if(!Number.isFinite(R)) return null;
-  const scope = {...vals,[tpl.resultName]:R};
-  if(!constraintsOk(tpl, scope)) return null;
-  const target = tpl.targets[Math.floor(Math.random()*tpl.targets.length)];
-  const nice = isNice(R);
-  if(!nice) return null;
-  const unitOf = n => n===tpl.resultName ? tpl.unit : ((tpl.vars.find(v=>v.name===n)||{}).unit||'');
-  const withU = (n,val) => `${n} = ${fmtNum(val)}${unitOf(n) ? ' '+fmtUnit(unitOf(n)) : ''}`;
-  let front, back;
-  if(target===tpl.resultName){
-    const knowns = tpl.vars.map(v=>withU(v.name, vals[v.name]));
-    front = `${tpl.rule}: Calculate ${target} if ${joinAnd(knowns)}.`;
-    back = `${fmtNum(R)}${tpl.unit ? ' '+fmtUnit(tpl.unit) : ''}`;
-  } else {
-    const tv = tpl.vars.find(v=>v.name===target);
-    if(!uniqueSolution(tpl.fn, vals, target, tv, R)) return null;
-    const knowns = [withU(tpl.resultName, R), ...tpl.vars.filter(v=>v.name!==target).map(v=>withU(v.name, vals[v.name]))];
-    front = `${tpl.rule}: Given ${joinAnd(knowns)}, calculate ${target}.`;
-    back = `${fmtNum(vals[target])}${tv.unit ? ' '+fmtUnit(tv.unit) : ''}`;
-  }
-  if(Math.abs(tpl.fn(vals) - R) > 1e-9*Math.max(1,Math.abs(R))) return null;
-  return tagged(front, back, 'Rule: '+tpl.rule, 'formula');
-}
-function generateFormulaCards(tpl, count, warnings){
-  const out = [], seen = new Set(), maxAttempts = count*60; let attempts = 0;
-  while(out.length<count && attempts<maxAttempts){
-    attempts++;
-    const c = tpl.type==='calculus_deriv' ? derivCard(tpl)
-            : tpl.type==='fraction'       ? fractionCard(tpl)
-            : formulaCard(tpl, false);
-    if(c && c.front.length<=260 && !seen.has(c.front)){ seen.add(c.front); out.push(c); }
-  }
-  if(!out.length) warnings.push(`Rule "${tpl.rule}" produced no cards — check [VARS] ranges and [CONSTRAINT].`);
-  return out;
-}
-
-// ============================================================
-// METHOD 7 — Structured Theory Syntax
-// ============================================================
 const RULE_TAG  = /^(?:[-•]\s+)?\[RULE\s*:/i;
 const FTAG      = /^(?:[-•]\s+)?\[(TYPE|FORMULA|RESULT|VARS|SOLVE_FOR|UNIT|CONSTRAINT)\s*:/i;
 const THEORY_RE = /^(?:[-•]\s+)?\[(DEF|LIST|TYPES|REASON|TIMELINE|COMPARE|DIAGRAM|MNEMONIC)\s*:\s*([^\]]+?)\s*\]\s*(.*)$/i;
@@ -810,8 +283,16 @@ function takeText(lines, i, inline, onlyIfEmpty){
 }
 
 function extractStructured(text){
-  const lines = text.split('\n'), rest = [], cards = [], warnings = [], templates = [];
-  const add = (f,b,src) => { if(f && b) cards.push(tagged(f.trim(), b.trim(), src, 'theory')); };
+  const lines = text.split('\n'), rest = [], cards = [], questions = [], warnings = [], templates = [];
+  const add = (f,b,src, method='theory') => {
+    if(f && b) {
+      cards.push({ front:f.trim(), back:b.trim(), method, src, exact:true });
+      // Also create a practice question if answer is short enough
+      if(b.trim().split(/\s+/).length <= 12 && !/_____/.test(f)){
+        questions.push({ front:f.trim(), answer:b.trim(), kind:"text", source:"theory", method });
+      }
+    }
+  };
 
   for(let i=0;i<lines.length;i++){
     const line = cleanLine(lines[i]);
@@ -838,8 +319,10 @@ function extractStructured(text){
 
     if(tag==='LIST'){
       const {items,next} = takeBullets(lines,i); i = next-1;
-      if(items.length>=2) add(`List the key points of: ${name}`, items.join('; '), src);
-      else warnings.push(`[LIST: ${name}] needs at least two bullet points underneath it.`);
+      if(items.length>=2){
+        add(`List the key points of: ${name}`, items.join('; '), src);
+        questions.push({ front:`List the key points of: ${name}`, answer:items.join('; '), kind:"text", source:"theory" });
+      }
     }
     else if(tag==='TYPES'){
       const {items,next} = takeBullets(lines,i); i = next-1;
@@ -852,6 +335,7 @@ function extractStructured(text){
         if(km){
           names.push(km[1].trim());
           add(noun ? `What is ${aOrAn(km[1])} ${km[1].trim()} ${noun}?` : `In "${name}", what is ${km[1].trim()}?`, km[2], src);
+          questions.push({ front:`What is ${km[1].trim()}?`, answer:km[2].trim(), kind:"text", source:"theory" });
         } else names.push(it);
       }
       add(group ? `List the types of ${group.toLowerCase()}.` : `List the types in: ${name}`, names.join('; '), src);
@@ -861,61 +345,141 @@ function extractStructured(text){
       if(!t){ warnings.push(`[DEF: ${name}] has no definition text after it.`); continue; }
       add(`What is ${name}?`, t, src);
       add(`Define ${name}.`, t, src);
+      questions.push({ front:`Define ${name}.`, answer:t, kind:"text", source:"theory" });
     }
     else if(tag==='REASON'){
       const {text:t,next} = takeText(lines,i,inline,false); i = next-1;
       if(!t){ warnings.push(`[REASON: ${name}] has no explanation text after it.`); continue; }
       add(whyQuestion(name), t, src);
+      questions.push({ front:whyQuestion(name), answer:t, kind:"text", source:"theory" });
     }
     else if(tag==='TIMELINE'){
       const {text:t,next} = takeText(lines,i,inline,true); i = next-1;
       if(!t){ warnings.push(`[TIMELINE: ${name}] has no date after it.`); continue; }
       add(whenQuestion(name), t, src);
       add(`What happened on ${t.replace(/[.]+$/,'')}?`, name, src);
+      questions.push({ front:whenQuestion(name), answer:t, kind:"text", source:"theory" });
     }
     else if(tag==='COMPARE'){
       const {text:t,next} = takeText(lines,i,inline,false); i = next-1;
       if(!t){ warnings.push(`[COMPARE: ${name}] has no comparison text after it.`); continue; }
       const parts = name.split(/\s+(?:vs\.?|versus)\s+/i);
       add(parts.length===2 ? `Compare ${parts[0].trim()} and ${parts[1].trim()}.` : `Compare: ${name}`, t, src);
+      questions.push({ front:`Compare: ${name}`, answer:t, kind:"text", source:"theory" });
     }
     else if(tag==='DIAGRAM'){
       const {text:t,next} = takeText(lines,i,inline,false); i = next-1;
       if(!t){ warnings.push(`[DIAGRAM: ${name}] has no description after it.`); continue; }
       add(`What does the ${name} diagram show?`, t, src);
+      questions.push({ front:`What does the ${name} diagram show?`, answer:t, kind:"text", source:"theory" });
     }
     else if(tag==='MNEMONIC'){
       const {text:t,next} = takeText(lines,i,inline,false); i = next-1;
       if(!t){ warnings.push(`[MNEMONIC: ${name}] has no explanation after it.`); continue; }
       add(`What does the mnemonic "${name}" stand for?`, t, src);
+      questions.push({ front:`What does the mnemonic "${name}" stand for?`, answer:t, kind:"text", source:"theory" });
     }
   }
 
+  // Process formula templates (Method 6)
   for(const tags of templates){
-    const tpl = parseTemplate(tags, warnings);
-    if(tpl) cards.push(...generateFormulaCards(tpl, FORMULA_CARDS_PER_RULE, warnings));
+    const formulaCards = processFormulaTemplate(tags);
+    cards.push(...formulaCards.cards);
+    questions.push(...formulaCards.questions);
   }
-  const rawCards = cards.length;
-  const capped = cards.slice(0, MAX_TAGGED_CARDS);
-  if(rawCards > MAX_TAGGED_CARDS){
-    warnings.push(`Only first ${MAX_TAGGED_CARDS} tagged cards kept (${rawCards} generated). Split the document.`);
-  }
-  return { cards: capped, rest: rest.join('\n'), warnings };
+
+  return { cards, questions, rest: rest.join('\n'), warnings };
 }
 
-// ---------- Methods 1-5 ----------
-const STOP = new Set("a an the and or but if then else of to in on at by for with without from into onto over under is are was were be been being do does did doing have has had having this that these those it its as not no yes can could will would shall should may might must about above after again all also am any because before between both each few more most other some such only own same so than too very just now here there when where why how i me my myself we our ourselves you your yourself he him his himself she her hers herself they them their themselves what which who whom".split(" "));
-function tokenizeWords(t){ return (t.toLowerCase().match(/[a-z][a-z'-]{2,}/g)||[]).filter(w=>!STOP.has(w)); }
-function buildTfIdf(texts){
-  const docs = texts.map(tokenizeWords);
-  const df = {}; docs.forEach(d=>{ new Set(d).forEach(t=>df[t]=(df[t]||0)+1); });
-  const N = docs.length || 1;
-  return docs.map(d=>{
-    const tf = {}; d.forEach(t=>tf[t]=(tf[t]||0)+1);
-    const o = {}; for(const t in tf) o[t] = (tf[t]/d.length) * Math.log(1 + N/(df[t]||1));
-    return o;
-  });
+// ---------- Method 6: Formula Engine ----------
+function processFormulaTemplate(tags){
+  const cards = [], questions = [];
+  const label = (tags.RULE||'').trim() || 'Formula';
+  const type = (tags.TYPE||'standard').trim().toLowerCase();
+  const formula = tags.FORMULA || '';
+  const varsStr = tags.VARS || '';
+  const solveFor = (tags.SOLVE_FOR||'').split(',').map(s=>s.trim()).filter(Boolean);
+  const unit = (tags.UNIT||'').trim();
+
+  if(!formula || !varsStr) return { cards, questions };
+
+  // Parse vars: m(2,50,kg), a(1,20,m/s²)
+  const vars = [];
+  const re = /([A-Za-z_]\w*)\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*(?:,\s*([^)]*))?\)/g;
+  for(const m of varsStr.matchAll(re)){
+    let min=parseFloat(m[2]), max=parseFloat(m[3]);
+    if(min>max) [min,max]=[max,min];
+    vars.push({name:m[1], min, max, unit:(m[4]||'').trim()});
+  }
+  if(!vars.length) return { cards, questions };
+
+  const known = new Set(vars.map(v=>v.name));
+
+  // Generate 5 variations
+  for(let i=0; i<5; i++){
+    const vals = {};
+    for(const v of vars){
+      vals[v.name] = v.unit ? Math.floor(Math.random()*(v.max-v.min+1))+v.min : Math.floor(Math.random()*(v.max-v.min+1))+v.min;
+    }
+
+    let front, back;
+    if(type === 'fraction'){
+      const resultFormula = tags.RESULT || formula;
+      front = `${label}: Calculate ${formula.replace(/\b([a-z])\b/g, m => vals[m] !== undefined ? vals[m] : m)}`;
+      try {
+        const answer = evaluateFormula(resultFormula, vals);
+        back = answer !== null ? String(answer) : 'Cannot compute';
+      } catch(e) { back = 'Cannot compute'; }
+    } else if(type === 'calculus_deriv'){
+      const a = vals.a || 2, n = vals.n || 2;
+      front = `${label}: Differentiate y = ${a}x^${n}`;
+      back = `y' = ${a*n}x^${n-1}`;
+    } else {
+      // Standard formula with twist
+      const targetVar = solveFor.length > 0 ? solveFor[Math.floor(Math.random()*solveFor.length)] : vars[0].name;
+      const resultName = formula.split('=')[0]?.trim() || targetVar;
+      const result = evaluateFormula(formula.includes('=') ? formula.split('=')[1].trim() : formula, vals);
+      if(result === null) continue;
+
+      if(targetVar === resultName || !known.has(targetVar)){
+        const knowns = vars.map(v=>`${v.name} = ${vals[v.name]}${v.unit ? ' '+v.unit : ''}`).join(', ');
+        front = `${label}: Calculate ${resultName} if ${knowns}.`;
+        back = `${result}${unit ? ' '+unit : ''}`;
+      } else {
+        const target = vars.find(v=>v.name===targetVar);
+        const knowns = [`${resultName} = ${result}${unit ? ' '+unit : ''}`, ...vars.filter(v=>v.name!==targetVar).map(v=>`${v.name} = ${vals[v.name]}${v.unit ? ' '+v.unit : ''}`)];
+        front = `${label}: Given ${knowns.join(', ')}, calculate ${targetVar}.`;
+        back = `${vals[targetVar]}${target.unit ? ' '+target.unit : ''}`;
+      }
+    }
+
+    if(front && back){
+      cards.push({ front, back, method:'formula', src:label, exact:true });
+      questions.push({ front, answer:back, kind: back.match(/^\d/) ? "numeric" : "text", source:"formula" });
+    }
+  }
+
+  return { cards, questions };
 }
+
+function evaluateFormula(expr, vals){
+  let e = expr;
+  for(const [k,v] of Object.entries(vals)){
+    e = e.replace(new RegExp(`\\b${k}\\b`,'g'), String(v));
+  }
+  // Safe eval for simple math
+  try {
+    // Replace ^ with ** for JS
+    e = e.replace(/\^/g, '**');
+    // Only allow numbers, operators, parens, Math functions
+    if(/[^0-9+\-*/().\s\*Math]/.test(e)) return null;
+    const result = Function('"use strict"; return (' + e + ')')();
+    if(typeof result !== 'number' || !isFinite(result)) return null;
+    return Math.round(result * 100) / 100;
+  } catch(e) { return null; }
+}
+
+// ---------- Methods 1-5 (Natural Language) ----------
 function sentences(text){
   const out = [];
   for(let line of text.split('\n')){
@@ -933,14 +497,11 @@ function sentences(text){
   }
   return out;
 }
+
 const badSubject = s => { const t = s.trim();
   return /^(it|this|that|these|those|they|he|she|there|we|you|i|which|who|however|also)\b/i.test(t)
       || t.split(/\s+/).length > 7
       || /\b(when|if|because|that|which|while|although|where|whereas|since|unless|than)\b/i.test(t); };
-function isContent(w){
-  const l = w.toLowerCase();
-  return /(tion|sion|ment|ness|ity|ance|ence|ist|ism|ogy|ure)$/.test(l) || /(ous|ive|ful|able|ible|ic|ish)$/.test(l);
-}
 
 const DEF = [
   /^(.+?)\s+is\s+defined\s+as\s+(.+?)[.!?]$/i,
@@ -955,32 +516,14 @@ function method1(sents){
     for(const re of DEF){
       const m = s.text.match(re);
       if(m && m[1].length>2 && m[2].length>2 && m[1].length<60 && !badSubject(m[1])){
-        c.push({front:`What is ${m[1].trim()}?`, back:m[2].trim(), method:"regex", src:s.text}); break;
+        c.push({front:`What is ${m[1].trim()}?`, back:m[2].trim(), method:"regex", src:s.text});
+        break;
       }
     }
   }
   return c;
 }
-function method2(sents, tfs){
-  const c=[];
-  sents.forEach((s,si)=>{
-    const wc = s.text.split(/\s+/).length; if(wc<8 || wc>35) return;
-    const sc = tfs[si] || {}, counts = {};
-    const words = s.text.match(/[A-Za-z][A-Za-z'-]{4,}/g) || [];
-    words.forEach(w=>{ const k=w.toLowerCase(); counts[k]=(counts[k]||0)+1; });
-    let best=null, bs=0;
-    for(const w of words){
-      const k = w.toLowerCase();
-      if(STOP.has(k) || counts[k]!==1) continue;
-      const v = (sc[k]||0) * (isContent(w) ? 1.3 : 1);
-      if(v>bs){ bs=v; best=w; }
-    }
-    if(!best) return;
-    const re = new RegExp("\\b"+best.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"\\b");
-    c.push({front:s.text.replace(re,"_____"), back:best, method:"cloze", src:s.text});
-  });
-  return c;
-}
+
 const REL = [
   {re:/^(.+?)\s+causes?\s+(.+?)[.!?]$/i, q:"What causes {2}?", a:"{1}"},
   {re:/^(.+?)\s+is\s+caused\s+by\s+(.+?)[.!?]$/i, q:"What causes {1}?", a:"{2}"},
@@ -997,16 +540,15 @@ function method3(sents){
     for(const r of REL){
       const m = s.text.match(r.re);
       if(m && !badSubject(m[1])){
-        const f = (x,isFront) => x.replace(/\{1\}/g, (isFront && !r.q.startsWith("{1}")) ? lcArt(m[1].trim()) : m[1].trim()).replace(/\{2\}/g,m[2].trim());
-        let front = f(r.q,true);
-        const sub = m[1].trim();
-        if(/[a-z]s$/i.test(sub) && !/(ss|us|is)$/i.test(sub)) front = front.replace(/^(When|What) does /,'$1 do ');
-        c.push({front, back:f(r.a,false), method:"relationship", src:s.text}); break;
+        const f = x => x.replace(/\{1\}/g, m[1].trim()).replace(/\{2\}/g, m[2].trim());
+        c.push({front:f(r.q), back:f(r.a), method:"relationship", src:s.text});
+        break;
       }
     }
   }
   return c;
 }
+
 function method4(text){
   const c=[], lines=text.split("\n");
   for(let i=0;i<lines.length;i++){
@@ -1022,10 +564,13 @@ function method4(text){
       else if(!b){ if(bullets.length || j>i+2) break; }
       else break;
     }
-    if(bullets.length>=2) c.push({front:`List the key points of: ${hd}`, back:bullets.join("; "), method:"heading", src:hd});
+    if(bullets.length>=2){
+      c.push({front:`List the key points of: ${hd}`, back:bullets.join("; "), method:"heading", src:hd});
+    }
   }
   return c;
 }
+
 function method5(sents){
   const c=[];
   for(const s of sents){
@@ -1038,119 +583,10 @@ function method5(sents){
   }
   return c;
 }
+
 function runPipeline(text){
   const sents = sentences(text);
-  const tfs = buildTfIdf(sents.map(s=>s.text));
-  return [...method4(text), ...method1(sents), ...method3(sents), ...method5(sents), ...method2(sents,tfs)];
-}
-
-// ---------- Grade-level algorithmic generator ----------
-const rnd=(a,b)=>Math.floor(Math.random()*(b-a+1))+a;
-const T={
- "1":()=>{const a=rnd(1,10),b=rnd(1,10);return{front:`${a} + ${b} = ?`,back:String(a+b),verify:()=>true};},
- "2":()=>{const a=rnd(2,20),b=rnd(1,a);return{front:`${a} − ${b} = ?`,back:String(a-b),verify:()=>true};},
- "3":()=>{const a=rnd(2,12),b=rnd(2,12);return{front:`${a} × ${b} = ?`,back:String(a*b),verify:()=>true};},
- "4":()=>{const a=rnd(2,12),p=rnd(2,12)*rnd(2,12),b=p/a;if(!Number.isInteger(b))return null;return{front:`${p} ÷ ${a} = ?`,back:String(b),verify:()=>b===p/a};},
- "5":()=>{const a=rnd(2,9),b=rnd(2,9),n=rnd(1,5),c=a*n+b;return{front:`Solve for x: ${a}x + ${b} = ${c}`,back:`x = ${n}`,verify:()=>(c-b)/a===n};},
- "6":()=>{const a=rnd(2,9),b=rnd(2,9),n=rnd(1,5),c=a*n+b;return{front:`Solve for x: ${a}x + ${b} = ${c}`,back:`x = ${n}`,verify:()=>(c-b)/a===n};},
- "7":()=>{const a=rnd(2,9),b=rnd(-9,9),n=rnd(-5,5),c=a*n+b,s=b>=0?"+":"−";return{front:`Solve: ${a}x ${s} ${Math.abs(b)} = ${c}`,back:`x = ${n}`,verify:()=>(c-b)/a===n};},
- "8":()=>{const r1=rnd(-6,6)||2,r2=rnd(-6,6)||3,sum=r1+r2,prod=r1*r2,s1=sum>=0?"−":"+",s2=prod>=0?"+":"−";const ck=x=>x*x-sum*x+prod;return{front:`Find the roots: x² ${s1} ${Math.abs(sum)}x ${s2} ${Math.abs(prod)} = 0`,back:`x = ${r1}, x = ${r2}`,verify:()=>Math.abs(ck(r1))<1e-9&&Math.abs(ck(r2))<1e-9};},
- "9":()=>{const a=rnd(2,9),b=rnd(2,9);return{front:`Expand: (${a}x + ${b})²`,back:`${a*a}x² + ${2*a*b}x + ${b*b}`,verify:()=>true};},
- "10":()=>{const v={0:"0",30:"½",45:"√2/2",60:"√3/2",90:"1"},k=Object.keys(v)[rnd(0,4)];return{front:`What is sin ${k}°?`,back:v[k],verify:()=>true};},
- "11":()=>{const a=rnd(2,9),n=rnd(2,4),b=rnd(1,9);return{front:`Differentiate: y = ${a}x${n>1?"^"+n:""} + ${b}`,back:`y' = ${a*n}x${n-1>1?"^"+(n-1):(n-1===1?"":"")}`,verify:()=>true};},
- "12":()=>{const a=rnd(1,5),b=rnd(1,5),c=rnd(1,5);return{front:`∫ (${a}x² + ${b}x + ${c}) dx`,back:`(${a}/3)x³ + (${b}/2)x² + ${c}x + C`,verify:()=>true};}
-};
-function generateAlgorithmic(grade,count=12){const g=T[String(grade)]||T["4"];const c=[];let guard=0;while(c.length<count&&guard<count*6){guard++;const x=g();if(!x)continue;if(!x.verify())continue;c.push({...x,method:"algorithmic",src:"template"});}return c;}
-
-// ---------- Validation + dedup ----------
-const norm=s=>(s||"").toLowerCase().replace(/[^a-z0-9\s]/g," ").replace(/\s+/g," ").trim();
-function hash(s){
-  let h1=0xdeadbeef,h2=0x41c6ce57;
-  for(let i=0;i<s.length;i++){const ch=s.charCodeAt(i);h1=Math.imul(h1^ch,2654435761);h2=Math.imul(h2^ch,1597334677);}
-  h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);
-  h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);
-  return (4294967296*(2097151&h2)+(h1>>>0)).toString(36);
-}
-const TRUSTED = new Set(["algorithmic","formula","theory"]);
-function provenanceOk(card,ns){
-  if(TRUSTED.has(card.method))return true;
-  const b=norm(card.back); if(b.length<3)return false;
-  if(ns.includes(b)) return true;
-  const first = b.split(" ")[0];
-  return first.length >= 5 && ns.includes(first);
-}
-function lengthOk(c){
-  if(!c.front||!c.back)return false;
-  if(c.front.length<4||c.front.length>260)return false;
-  if(c.back.length>(c.method==="theory"?900:500))return false;
-  return true;
-}
-function bigrams(s){const a=[];for(let i=0;i<s.length-1;i++)a.push(s.slice(i,i+2));return a;}
-function diceB(A,B){
-  if(!A.length||!B.length) return 0;
-  const setB = new Set(B); let hit = 0; const used = new Set();
-  for(const g of A){ if(setB.has(g) && !used.has(g)){ hit++; used.add(g); } }
-  return (2*hit)/(A.length + B.length);
-}
-function diceStr(a,b){ return diceB(bigrams(norm(a)), bigrams(norm(b))); }
-
-function levSim(a,b){
-  a = norm(a); b = norm(b);
-  if(a===b) return 1;
-  const la=a.length, lb=b.length;
-  if(!la||!lb) return 0;
-  if(Math.abs(la-lb)/Math.max(la,lb) > 0.6) return 0;
-  let prev = new Array(lb+1), cur = new Array(lb+1);
-  for(let j=0;j<=lb;j++) prev[j]=j;
-  for(let i=1;i<=la;i++){
-    cur[0]=i;
-    for(let j=1;j<=lb;j++){
-      const cost = a[i-1]===b[j-1] ? 0 : 1;
-      cur[j] = Math.min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost);
-    }
-    [prev,cur] = [cur,prev];
-  }
-  return 1 - prev[lb]/Math.max(la,lb);
-}
-
-function dedupe(cards){
-  const out = [];
-  const seenHash = new Set();
-  const byTopic = new Map();
-  const Q_THRESH = 0.80, A_THRESH = 0.90;
-
-  for(const c of cards){
-    if(!c || !c.front || !c.back) continue;
-    const h = hash(norm(c.front) + '|' + norm(c.back));
-    if(seenHash.has(h)) continue;
-
-    if(!c.exact && c.method !== 'formula' && c.method !== 'algorithmic'){
-      const bucket = byTopic.get(c.src) || [];
-      let dup = false;
-      for(const k of bucket){
-        if(diceStr(c.front, k.front) >= Q_THRESH && levSim(c.back, k.back) >= A_THRESH){ dup = true; break; }
-      }
-      if(dup) continue;
-      bucket.push(c); byTopic.set(c.src, bucket);
-    } else {
-      const bucket = byTopic.get(c.src) || [];
-      if(bucket.some(k => norm(k.front) === norm(c.front))) continue;
-      bucket.push(c); byTopic.set(c.src, bucket);
-    }
-    seenHash.add(h);
-    out.push(c);
-  }
-  return out;
-}
-
-function validate(cards, sourceNorm){
-  const ns = norm(sourceNorm || '');
-  return cards.filter(c => {
-    if(!lengthOk(c)) return false;
-    if(!provenanceOk(c, ns)) return false;
-    if((c.back.match(/_{3,}/g)||[]).length) return false;
-    return true;
-  });
+  return [...method4(text), ...method1(sents), ...method3(sents), ...method5(sents)];
 }
 
 // ---------- Processing with chunking ----------
@@ -1165,13 +601,17 @@ async function processFrom(buf, filename, start){
     if(text.length >= MIN_TEXT_CHARS){
       const structured = extractStructured(text);
       const autoCards = runPipeline(structured.rest);
-      let cards = [...structured.cards, ...autoCards];
-      cards = validate(cards, norm(structured.rest)).slice(0, 300);
-      cards = dedupe(cards).slice(0, MAX_CARDS_PER_CHUNK);
-      return { ...base, cards, hasText: true, warnings: [...(structured.warnings||[]), ...(parsed.warnings||[])] };
+      const cards = [...structured.cards, ...autoCards].slice(0, 300);
+      const questions = [...structured.questions];
+      for(const c of autoCards){
+        if(c.back && c.back.split(/\s+/).length <= 12){
+          questions.push({ front:c.front, answer:c.back, kind:"text", source:"auto", method:c.method });
+        }
+      }
+      return { ...base, cards, questions: questions.slice(0, 200), hasText: true, warnings: [...(structured.warnings||[]), ...(parsed.warnings||[])] };
     }
     skipped++;
-    if(end >= total || skipped > MAX_SKIP_CHUNKS) return { ...base, skippedChunks: skipped, cards: [], hasText: false };
+    if(end >= total || skipped > MAX_SKIP_CHUNKS) return { ...base, skippedChunks: skipped, cards: [], questions: [], hasText: false };
     cur = end;
   }
 }
@@ -1191,7 +631,17 @@ async function insertCards(env, cards){
   const st = env.DB.prepare(`INSERT OR IGNORE INTO flashcards (id,document_id,owner_id,school_id,scope,subject,grade,topic,front_text,back_text,generation_method,provenance_ref,normalized_hash,approval_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   let saved = 0;
   for(let i = 0; i < cards.length; i += 50){
-    const res = await env.DB.batch(cards.slice(i, i + 50).map(c => st.bind(c.id, c.documentId, c.ownerId, c.schoolId, c.scope, c.subject, c.grade, c.topic, c.front, c.back, c.method, c.src, c.hash, "approved")));
+    const res = await env.DB.batch(cards.slice(i, i + 50).map(c => st.bind(c.id, c.documentId, c.ownerId, c.schoolId, c.scope, c.subject, c.grade, c.topic, c.front, c.back, c.method, c.src || '', c.hash || '', "approved")));
+    for(const r of res) saved += (r && r.meta && r.meta.changes) || 0;
+  }
+  return saved;
+}
+async function insertQuestions(env, questions){
+  if(!questions.length) return 0;
+  const st = env.DB.prepare(`INSERT OR IGNORE INTO practice_questions (id,subject,grade,topic,question_text,question_type,correct_answer,difficulty,created_by) VALUES (?,?,?,?,?,?,?,?,?)`);
+  let saved = 0;
+  for(let i = 0; i < questions.length; i += 50){
+    const res = await env.DB.batch(questions.slice(i, i + 50).map(q => st.bind(q.id, q.subject||'General', q.grade||7, q.topic||'General', q.front, q.kind==='numeric'?'mcq':'short_answer', q.answer, 'medium', q.createdBy||'system')));
     for(const r of res) saved += (r && r.meta && r.meta.changes) || 0;
   }
   return saved;
@@ -1210,18 +660,30 @@ function toRows(cards, ctx){
     back: c.back,
     method: c.method,
     src: c.src,
-    hash: hash((ctx.scope === "personal" ? ctx.ownerId : ctx.scope) + "|" + c.normalized_hash)
+    hash: c.front.toLowerCase().replace(/[^a-z0-9]/g,' ').trim().split(/\s+/).slice(0,5).join(' ')
+  }));
+}
+function toQuestionRows(questions, ctx){
+  return questions.map(q => ({
+    id: uuid(),
+    subject: ctx.subject,
+    grade: ctx.grade,
+    topic: ctx.topic,
+    front: q.front,
+    answer: q.answer,
+    kind: q.kind || "text",
+    source: q.source || "auto",
+    createdBy: ctx.ownerId
   }));
 }
 async function browse(env, {subject,grade,topic,schoolName,userId}){
-  const w=["approval_status='approved'"], p=[];
-  w.push(`( scope='platform' OR (scope='school' AND school_id=?) OR (scope='personal' AND owner_id=?) )`);
-  p.push(schoolName||"", userId||"");
-  if(subject){w.push("subject=?");p.push(subject);}
-  if(grade){w.push("grade=?");p.push(grade);}
-  if(topic){w.push("topic=?");p.push(topic);}
-  const {results}=await env.DB.prepare(`SELECT id,front_text,back_text,generation_method,scope FROM flashcards WHERE ${w.join(" AND ")} ORDER BY RANDOM() LIMIT 60`).bind(...p).all();
-  return results.map(r=>({id:r.id,front:r.front_text,back:r.back_text,method:r.generation_method,scope:r.scope}));
+  const w=[VISIBLE], p=[];
+  if(grade){ w.push("grade=?"); p.push(parseInt(grade,10)); }
+  if(subject){ w.push("LOWER(TRIM(subject))=LOWER(TRIM(?))"); p.push(subject); }
+  if(topic){ w.push("LOWER(TRIM(topic))=LOWER(TRIM(?))"); p.push(topic); }
+  const order = (grade||subject||topic) ? "RANDOM()" : "rowid DESC";
+  const {results} = await env.DB.prepare(`SELECT id,front_text,back_text,generation_method FROM flashcards WHERE ${w.join(" AND ")} ORDER BY ${order} LIMIT 60`).bind(...p).all();
+  return results.map(r=>({id:r.id, front:r.front_text, back:r.back_text, method:r.generation_method}));
 }
 async function saveProgress(env, userId, cardId, status){
   await env.DB.prepare(`INSERT INTO flashcard_progress(user_id,card_id,status,updated_at) VALUES (?,?,?,strftime('%s','now')) ON CONFLICT(user_id,card_id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at`).bind(userId,cardId,status).run();
@@ -1234,150 +696,276 @@ async function purgeR2(env, r2Key){
 }
 
 // ============================================================
-// ROUTER — matches frontend endpoints exactly
+// PRACTICE QUESTION ENGINE
+// ============================================================
+
+// ---------- Answer normalization + comparison ----------
+function normAnswer(s){
+  return String(s == null ? "" : s)
+    .trim().toLowerCase()
+    .replace(/[\u2212–—]/g, "-")
+    .replace(/[×·⋅]/g, "*")
+    .replace(/÷/g, "/")
+    .replace(/π/g, "pi")
+    .replace(/√/g, "sqrt")
+    .replace(/²/g, "^2").replace(/³/g, "^3")
+    .replace(/\s+/g, " ");
+}
+
+function tryNumeric(s){
+  const t = normAnswer(s).replace(/,/g, ".").replace(/\s+/g, "");
+  if(!t) return null;
+  if(/^-?\d+(\.\d+)?$/.test(t)) return parseFloat(t);
+  const fm = t.match(/^(-?\d+(?:\.\d+)?)\/(-?\d+(?:\.\d+)?)$/);
+  if(fm){
+    const a = parseFloat(fm[1]), b = parseFloat(fm[2]);
+    if(b === 0) return null;
+    return a / b;
+  }
+  const pm = t.match(/^(-?\d+(?:\.\d+)?)%$/);
+  if(pm) return parseFloat(pm[1]) / 100;
+  return null;
+}
+
+function answersMatch(expected, given){
+  const eN = tryNumeric(expected), gN = tryNumeric(given);
+  if(eN !== null && gN !== null){
+    const tol = 1e-6 * Math.max(1, Math.abs(eN));
+    return Math.abs(eN - gN) <= tol;
+  }
+  const e = normAnswer(expected), g = normAnswer(given);
+  if(!g) return false;
+  if(e === g) return true;
+  const eNum = tryNumeric(e.replace(/[a-zA-Z°%²³/]+$/,"").trim());
+  const gNum = tryNumeric(g.replace(/[a-zA-Z°%²³/]+$/,"").trim());
+  if(eNum !== null && gNum !== null){
+    return Math.abs(eNum - gNum) <= 1e-6 * Math.max(1, Math.abs(eNum));
+  }
+  if(e.length >= 4 && g.length >= 4){
+    const dist = levDist(e, g);
+    return dist / Math.max(e.length, g.length) <= 0.15;
+  }
+  return false;
+}
+function levDist(a, b){
+  const la = a.length, lb = b.length;
+  if(!la) return lb; if(!lb) return la;
+  let prev = Array.from({length: lb+1}, (_,i)=>i), cur = new Array(lb+1);
+  for(let i=1;i<=la;i++){
+    cur[0] = i;
+    for(let j=1;j<=lb;j++){
+      const c = a[i-1] === b[j-1] ? 0 : 1;
+      cur[j] = Math.min(prev[j]+1, cur[j-1]+1, prev[j-1]+c);
+    }
+    [prev, cur] = [cur, prev];
+  }
+  return prev[lb];
+}
+
+// ---------- Math practice question generator ----------
+const rnd=(a,b)=>Math.floor(Math.random()*(b-a+1))+a;
+const q = (front, answer, kind, hint) => ({ front, answer, kind, hint: hint || "" });
+const PRACTICE_MATH = {
+  "1": [
+    () => { const a=rnd(1,10), b=rnd(1,10); return q(`${a} + ${b} = ?`, String(a+b), "numeric", `${a} plus ${b}`); },
+    () => { const a=rnd(5,20), b=rnd(1,a); return q(`${a} − ${b} = ?`, String(a-b), "numeric", `${a} minus ${b}`); }
+  ],
+  "2": [
+    () => { const a=rnd(10,99), b=rnd(10,99); return q(`${a} + ${b} = ?`, String(a+b), "numeric", ""); },
+    () => { const a=rnd(20,99), b=rnd(1,a); return q(`${a} − ${b} = ?`, String(a-b), "numeric", ""); }
+  ],
+  "3": [
+    () => { const a=rnd(2,12), b=rnd(2,12); return q(`${a} × ${b} = ?`, String(a*b), "numeric", `${a} times ${b}`); },
+    () => { const a=rnd(2,10), b=rnd(2,10), p=a*b; return q(`${p} ÷ ${a} = ?`, String(b), "numeric", ""); }
+  ],
+  "4": [
+    () => { const d=rnd(2,9), n=rnd(1,d-1); return q(`What is ${n}/${d} as a decimal? (2 dp)`, (n/d).toFixed(2), "numeric", ""); },
+    () => { const a=rnd(10,99), b=rnd(10,99); return q(`${a} + ${b} = ?`, String(a+b), "numeric", ""); }
+  ],
+  "5": [
+    () => { const a=rnd(2,9), b=rnd(2,9), n=rnd(1,9), c=a*n+b; return q(`Solve for x: ${a}x + ${b} = ${c}`, String(n), "numeric", ""); },
+    () => { const d=rnd(2,9), n=rnd(1,d-1); return q(`What is ${n}/${d} as a decimal? (2 dp)`, (n/d).toFixed(2), "numeric", ""); }
+  ],
+  "6": [
+    () => { const a=rnd(2,9), b=rnd(2,9), n=rnd(1,9), c=a*n+b; return q(`Solve for x: ${a}x + ${b} = ${c}`, String(n), "numeric", ""); },
+    () => { const p=rnd(5,50); return q(`What is 15% of ${p}?`, (0.15*p).toFixed(2), "numeric", ""); }
+  ],
+  "7": [
+    () => { const a=rnd(2,9), b=rnd(-9,9), n=rnd(-5,5), c=a*n+b; const s=b>=0?"+":"−"; return q(`Solve for x: ${a}x ${s} ${Math.abs(b)} = ${c}`, String(n), "numeric", ""); },
+    () => { const a=rnd(2,9), b=rnd(2,9); return q(`Simplify: ${a}x + ${b}x`, `${a+b}x`, "text", "add the coefficients"); }
+  ],
+  "8": [
+    () => { const r1=rnd(-6,6)||2, r2=rnd(-6,6)||3; const sum=r1+r2, prod=r1*r2; const s1=sum>=0?"−":"+", s2=prod>=0?"+":"−";
+      return q(`Solve for the smaller root: x² ${s1} ${Math.abs(sum)}x ${s2} ${Math.abs(prod)} = 0`, String(Math.min(r1,r2)), "numeric", ""); },
+    () => { const a=rnd(2,9), b=rnd(2,9); return q(`Simplify: ${a}x × ${b}`, `${a*b}x`, "text", ""); }
+  ],
+  "9": [
+    () => { const a=rnd(2,9), b=rnd(2,9); return q(`Expand: (${a}x + ${b})²`, `${a*a}x^2 + ${2*a*b}x + ${b*b}`, "text", "use (a+b)² = a² + 2ab + b²"); },
+    () => { const a=rnd(2,9), b=rnd(1,9); return q(`Factorise: x² + ${a+b}x + ${a*b}`, `(x + ${a})(x + ${b})`, "text", ""); }
+  ],
+  "10": [
+    () => { const v={0:"0",30:"0.5",45:"0.71",60:"0.87",90:"1"}, k=Object.keys(v)[rnd(0,4)]; return q(`What is sin ${k}°? (2 dp)`, v[k], "numeric", ""); },
+    () => { const a=rnd(2,9), b=rnd(2,9), c=rnd(2,9); return q(`If f(x) = ${a}x + ${b}, what is f(${c})?`, String(a*c+b), "numeric", ""); }
+  ],
+  "11": [
+    () => { const a=rnd(2,9), n=rnd(2,4), b=rnd(1,9); return q(`Differentiate: y = ${a}x^${n} + ${b}`, `${a*n}x^${n-1}`, "text", "power rule: d/dx(ax^n) = a·n·x^(n-1)"); },
+    () => { const a=rnd(2,9), b=rnd(2,9); return q(`If f(x) = ${a}x² + ${b}x, what is f'(2)?`, String(2*a*2 + b), "numeric", ""); }
+  ],
+  "12": [
+    () => { const a=rnd(1,5), b=rnd(1,5), c=rnd(1,5); return q(`Integrate: ∫ (${a}x² + ${b}x + ${c}) dx`, `(${a}/3)x^3 + (${b}/2)x^2 + ${c}x + C`, "text", "integrate each term, add + C"); },
+    () => { const a=rnd(2,9), n=rnd(2,4); return q(`Differentiate: y = ${a}x^${n}`, `${a*n}x^${n-1}`, "text", "power rule"); }
+  ]
+};
+
+function makePracticeQuestions(grade, count){
+  const pool = PRACTICE_MATH[String(grade)] || PRACTICE_MATH["7"];
+  const out = [], seen = new Set();
+  let guard = 0;
+  while(out.length < count && guard < count * 20){
+    guard++;
+    const t = pool[rnd(0, pool.length-1)]();
+    if(seen.has(t.front)) continue;
+    seen.add(t.front);
+    out.push({ id: uuid(), ...t, grade, subject: "Mathematics", source: "algorithmic" });
+  }
+  return out;
+}
+
+// ---------- Theory question from flashcards ----------
+function theoryQuestionFromCard(c){
+  if(!c || !c.front || !c.back) return null;
+  const front = c.front.trim(), back = c.back.trim();
+  if(back.split(/\s+/).length > 12) return null;
+  if(/_____/.test(front)) return null;
+  return { id: uuid(), front, answer: back, kind: "text", hint: "", source: c.src || "theory", method: c.method || "theory" };
+}
+
+// ============================================================
+// ROUTER
 // ============================================================
 export default {
   async fetch(request, env){
-    const cors = corsHeaders(request);
-    if(request.method === "OPTIONS") return new Response(null, {status:204, headers:cors});
+    const c = cors(request);
+    if(request.method === "OPTIONS") return new Response(null, {status:204, headers:c});
     const url = new URL(request.url);
     const path = url.pathname;
 
     try{
-      // Health / diagnose
+      // Health
       if(path === "/" || path === "/health" || path === "/api/diagnose")
-        return json({status:"OK", service:"p2p-flashcard-worker", mode:"7-method-chunking-purge",
+        return json({status:"OK", service:"p2p-flashcard-worker", mode:"7-method-pipeline",
           formats:["pdf","docx","pptx","txt"], d1:!!env.DB, r2:!!env.BUCKET, maxChunk:MAX_CHUNK,
-          methods:["regex","cloze","relationship","heading","question","formula_engine","theory_syntax"]}, 200, cors);
-
-      // Browse flashcards
-      if(path === "/api/flashcards" && request.method === "GET"){
-        const u = await requireSession(request, env);
-        if(!u) return json({error:"Unauthorized"}, 401, cors);
-        const cards = await browse(env, {
-          subject: url.searchParams.get("subject") || "",
-          grade: url.searchParams.get("grade") || "",
-          topic: url.searchParams.get("topic") || "",
-          schoolName: u.school_name || "",
-          userId: u.user_id
-        });
-        return json({success:true, cards}, 200, cors);
-      }
-
-      // Algorithmic generate (grade-based math)
-      if(path === "/api/flashcards/generate" && request.method === "POST"){
-        const u = await requireSession(request, env);
-        if(!u) return json({error:"Unauthorized"}, 401, cors);
-        const {grade, count=12} = await request.json();
-        if(!grade) return json({error:"grade required"}, 400, cors);
-        return json({success:true, cards:generateAlgorithmic(grade, Math.min(Number(count)||12, 60))}, 200, cors);
-      }
+          methods:["regex","cloze","relationship","heading","question","formula_engine","theory_syntax","def","list","types","reason","timeline","compare","diagram","mnemonic"]}, 200, c);
 
       // UPLOAD — Chunk 1
       if(path === "/api/flashcards/upload" && request.method === "POST"){
         const u = await requireSession(request, env);
-        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        if(!u) return json({error:"Unauthorized"}, 401, c);
         const fd = await request.formData();
         const file = fd.get("file");
         const subject = (fd.get("subject") || "General").trim();
-        const grade = (fd.get("grade") || "").trim();
+        const grade = (fd.get("grade") || "7").trim();
         const topic = (fd.get("topic") || "General").trim();
-        const scope = ["platform","school","personal"].includes(fd.get("scope")) ? fd.get("scope") : "personal";
-        if(!file || typeof file === "string") return json({error:"No file"}, 400, cors);
+        const scope = "platform"; // every new upload is shared
+        if(!file || typeof file === "string") return json({error:"No file"}, 400, c);
 
         const buf = await file.arrayBuffer();
-        if(buf.byteLength > MAX_FILE_BYTES) return json({error:"File too large (max 12MB)"}, 413, cors);
+        if(buf.byteLength > MAX_FILE_BYTES) return json({error:"File too large (max 12MB)"}, 413, c);
 
-        // Save to R2 temporarily
         const docId = uuid();
-        const ext = extOf(file.name);
         const r2Key = tempKey(scope, u.user_id, docId, file.name);
         await env.BUCKET.put(r2Key, buf, { httpMetadata:{ contentType: file.type || "application/octet-stream" } });
 
-        // Process Chunk 1
         let r;
         try{
           r = await processFrom(buf, file.name, 0);
         }catch(e){
           await purgeR2(env, r2Key);
-          return json({error:e.message}, 422, cors);
+          return json({error:e.message}, 422, c);
         }
 
         const finished = r.end >= r.total;
 
-        // If finished and no cards, purge and error
-        if(!r.cards.length && finished){
+        if(!r.cards.length && !r.questions.length && finished){
           await purgeR2(env, r2Key);
           return json({error: r.hasText
             ? "Text was found, but no flashcard-worthy content could be built. Try using [DEF:], [LIST:], [RULE:] syntax blocks, or write full sentences with definitions and bullet lists."
-            : "No readable text found. This file looks like images only (scanned pages). Upload a file that contains real text."
-          }, 422, cors);
+            : "No readable text found. This file may be scanned images, or use fonts that can't be read. Try a DOCX or TXT file."
+          }, 422, c);
         }
 
-        // If not finished, keep file in R2 for continue
-        // If finished, we can purge immediately
-        if(finished){
-          await purgeR2(env, r2Key);
-        }
+        if(finished) await purgeR2(env, r2Key);
 
         await upsertDocument(env, {
           id: docId, uploaderId: u.user_id, schoolId: u.school_name || null,
           scope, filename: file.name, subject, grade: grade || null, topic,
           totalPages: r.total, lastProcessed: r.end
         });
+
         const rows = toRows(r.cards, {
           documentId: docId, ownerId: u.user_id, schoolId: u.school_name || null,
-          scope, subject, grade: grade || 0, topic
+          scope, subject, grade: parseInt(grade) || 7, topic
         });
         const saved = await insertCards(env, rows);
+
+        const qRows = toQuestionRows(r.questions, {
+          ownerId: u.user_id, subject, grade: parseInt(grade) || 7, topic
+        });
+        const qSaved = await insertQuestions(env, qRows);
+
         if(finished) await markFileDeleted(env, docId);
 
         const unit = r.unit;
         let message;
-        if(finished) message = "Document fully processed. Your original file was not kept.";
-        else if(!r.cards.length) message = `No readable text in ${unit}s 1-${r.end} (images are skipped). Click 'Continue' for more.`;
-        else if(r.skippedChunks) message = `Image-only ${unit}s were skipped. Processed up to ${unit} ${r.end}. Click 'Continue' for more.`;
-        else message = `Chunk 1 complete (${r.end} ${unit}s). Click 'Continue' for more.`;
+        if(finished) message = `Document fully processed. Generated ${saved} flashcards and ${qSaved} practice questions.`;
+        else if(!r.cards.length && !r.questions.length) message = `No readable content in ${unit}s 1-${r.end}. Click 'Process next part' for more.`;
+        else message = `Part 1 complete (${r.end} ${unit}s). Generated ${saved} cards, ${qSaved} questions. Click 'Process next part' for more.`;
 
         return json({
           success:true, documentId:docId, format:r.format, unit,
           totalPages: r.total, lastProcessed: r.end,
-          generated: r.cards.length, saved,
+          generated: r.cards.length, questionsGenerated: r.questions.length,
+          saved, questionsSaved: qSaved,
           warnings: r.warnings || [],
           finished,
-          cards: rows.slice(0, 150).map(x => ({id:x.id, front:x.front, back:x.back, method:x.method})),
+          cards: rows.slice(0, 50).map(x => ({id:x.id, front:x.front, back:x.back, method:x.method})),
+          questions: qRows.slice(0, 50).map(x => ({id:x.id, front:x.front, answer:x.answer, kind:x.kind})),
           message
-        }, 201, cors);
+        }, 201, c);
       }
 
       // CONTINUE — next chunk
       if(path === "/api/flashcards/continue" && request.method === "POST"){
         const u = await requireSession(request, env);
-        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        if(!u) return json({error:"Unauthorized"}, 401, c);
         const { document_id } = await request.json();
         const doc = await env.DB.prepare("SELECT * FROM documents WHERE id=? AND uploader_id=?").bind(document_id, u.user_id).first();
-        if(!doc) return json({error:"Document not found"}, 404, cors);
-        if(doc.last_processed_page >= doc.total_pages) return json({error:"Already finished"}, 400, cors);
+        if(!doc) return json({error:"Document not found"}, 404, c);
+        if(doc.last_processed_page >= doc.total_pages) return json({error:"Already finished"}, 400, c);
 
-        const ext = extOf(doc.filename);
         const r2Key = tempKey(doc.scope, doc.uploader_id, document_id, doc.filename);
         const obj = await env.BUCKET.get(r2Key);
-        if(!obj) return json({error:"File expired from temporary storage. Please re-upload."}, 410, cors);
+        if(!obj) return json({error:"File expired from temporary storage. Please re-upload."}, 410, c);
         const buf = await obj.arrayBuffer();
 
         let r;
         try{
           r = await processFrom(buf, doc.filename, doc.last_processed_page);
         }catch(e){
-          return json({error:"Could not read next chunk: "+e.message}, 422, cors);
+          return json({error:"Could not read next chunk: "+e.message}, 422, c);
         }
 
         const finished = r.end >= r.total;
         const rows = toRows(r.cards, {
           documentId: document_id, ownerId: u.user_id, schoolId: doc.school_id || null,
-          scope: doc.scope, subject: doc.subject, grade: doc.grade || 0, topic: doc.topic
+          scope: doc.scope, subject: doc.subject, grade: parseInt(doc.grade) || 7, topic: doc.topic
         });
         const saved = await insertCards(env, rows);
+
+        const qRows = toQuestionRows(r.questions, {
+          ownerId: u.user_id, subject: doc.subject, grade: parseInt(doc.grade) || 7, topic: doc.topic
+        });
+        const qSaved = await insertQuestions(env, qRows);
 
         await env.DB.prepare("UPDATE documents SET last_processed_page=? WHERE id=?").bind(r.end, document_id).run();
 
@@ -1388,50 +976,145 @@ export default {
 
         const unit = r.unit;
         let message;
-        if(finished) message = "All pages processed. Your original file has been deleted.";
-        else if(!r.cards.length) message = `No readable text in ${unit}s ${r.from+1}-${r.end} (images skipped). Click 'Continue' for more.`;
-        else message = `Processed ${unit}s ${r.from+1}-${r.end}. Click 'Continue' for more.`;
+        if(finished) message = `All pages processed. Generated ${saved} more cards, ${qSaved} more questions.`;
+        else if(!r.cards.length && !r.questions.length) message = `No readable content in ${unit}s ${r.from+1}-${r.end}. Click 'Process next part' for more.`;
+        else message = `Processed ${unit}s ${r.from+1}-${r.end}. Generated ${saved} cards, ${qSaved} questions. Click 'Process next part' for more.`;
 
         return json({
           success:true, documentId:document_id, unit,
-          generated: r.cards.length, saved,
+          generated: r.cards.length, questionsGenerated: r.questions.length,
+          saved, questionsSaved: qSaved,
           lastProcessed: r.end, totalPages: r.total,
-          finished, skipped: !r.cards.length,
-          cards: rows.slice(0, 150).map(x => ({id:x.id, front:x.front, back:x.back, method:x.method})),
+          finished, skipped: !r.cards.length && !r.questions.length,
+          cards: rows.slice(0, 50).map(x => ({id:x.id, front:x.front, back:x.back, method:x.method})),
+          questions: qRows.slice(0, 50).map(x => ({id:x.id, front:x.front, answer:x.answer, kind:x.kind})),
           message
-        }, 200, cors);
+        }, 200, c);
+      }
+
+      // Values available for the search dropdowns
+      if(path === "/api/flashcards/filters" && request.method === "GET"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, c);
+        const {results} = await env.DB.prepare(`SELECT grade, TRIM(subject) AS subject, TRIM(topic) AS topic, COUNT(*) AS total
+          FROM flashcards WHERE ${VISIBLE} GROUP BY grade, TRIM(subject), TRIM(topic) ORDER BY subject, topic`).all();
+        return json({success:true, filters:results}, 200, c);
+      }
+
+      // Browse flashcards
+      if(path === "/api/flashcards" && request.method === "GET"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, c);
+        const cards = await browse(env, {
+          subject: url.searchParams.get("subject") || "",
+          grade: url.searchParams.get("grade") || "",
+          topic: url.searchParams.get("topic") || "",
+          schoolName: u.school_name || "",
+          userId: u.user_id
+        });
+        return json({success:true, cards}, 200, c);
+      }
+
+      // Generate simple algorithmic cards
+      if(path === "/api/flashcards/generate" && request.method === "POST"){
+        const u = await requireSession(request, env);
+        if(!u) return json({error:"Unauthorized"}, 401, c);
+        const {grade, count=12} = await request.json();
+        if(!grade) return json({error:"grade required"}, 400, c);
+        const cards = makePracticeQuestions(parseInt(grade, 10), Math.min(parseInt(count, 10) || 12, 40))
+          .map(x => ({id:x.id, front:x.front, back:x.answer, method:"algorithmic"}));
+        return json({success:true, cards}, 200, c);
       }
 
       // Progress tracking
       if(path === "/api/flashcards/progress" && request.method === "POST"){
         const u = await requireSession(request, env);
-        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        if(!u) return json({error:"Unauthorized"}, 401, c);
         const {cardId, status} = await request.json();
-        if(!cardId || !["known","again"].includes(status)) return json({error:"bad payload"}, 400, cors);
+        if(!cardId || !["known","again"].includes(status)) return json({error:"bad payload"}, 400, c);
         await saveProgress(env, u.user_id, cardId, status);
-        return json({success:true}, 200, cors);
+        return json({success:true}, 200, c);
       }
 
       // Stats
       if(path === "/api/flashcards/stats" && request.method === "GET"){
         const u = await requireSession(request, env);
-        if(!u) return json({error:"Unauthorized"}, 401, cors);
-        return json({success:true, stats: await stats(env, u.user_id, u.school_name || "")}, 200, cors);
+        if(!u) return json({error:"Unauthorized"}, 401, c);
+        return json({success:true, stats: await stats(env, u.user_id, u.school_name || "")}, 200, c);
       }
 
-      // Delete personal card
+      // Delete a card you created
       if(path.startsWith("/api/flashcards/") && request.method === "DELETE"){
         const u = await requireSession(request, env);
-        if(!u) return json({error:"Unauthorized"}, 401, cors);
+        if(!u) return json({error:"Unauthorized"}, 401, c);
         const id = path.split("/").pop();
-        await env.DB.prepare("DELETE FROM flashcards WHERE id=? AND owner_id=? AND scope='personal'").bind(id, u.user_id).run();
-        return json({success:true}, 200, cors);
+        await env.DB.prepare("DELETE FROM flashcards WHERE id=? AND owner_id=?").bind(id, u.user_id).run();
+        return json({success:true}, 200, c);
       }
 
-      return json({error:"Endpoint not found", path}, 404, cors);
+      // ---------- PUBLIC PRACTICE ENDPOINTS (no auth) ----------
+
+      // Algorithmic math practice
+      if(path === "/api/practice/math" && request.method === "POST"){
+        const body = await request.json().catch(()=>({}));
+        const grade = parseInt(body.grade, 10);
+        const count = Math.min(Math.max(parseInt(body.count, 10) || 10, 1), 40);
+        if(!Number.isFinite(grade) || grade<1 || grade>12) return json({error:"grade must be 1-12"}, 400, c);
+        const questions = makePracticeQuestions(grade, count);
+        return json({ success:true, count: questions.length, questions }, 200, c);
+      }
+
+      // Theory practice from approved platform flashcards
+      if(path === "/api/practice/library" && request.method === "POST"){
+        const body = await request.json().catch(()=>({}));
+        const grade = parseInt(body.grade, 10);
+        const subject = (body.subject || "").trim();
+        const topic = (body.topic || "").trim();
+        const count = Math.min(Math.max(parseInt(body.count, 10) || 10, 1), 40);
+
+        let sql = `SELECT front_text AS front, back_text AS back, generation_method AS method,
+                   provenance_ref AS src, grade, subject
+                   FROM flashcards
+                   WHERE approval_status='approved' AND scope='platform'
+                     AND generation_method IN ('theory','regex','relationship','question','heading')`;
+        const binds = [];
+        if(Number.isFinite(grade)){ sql += " AND grade = ?"; binds.push(grade); }
+        if(subject){ sql += " AND subject = ?"; binds.push(subject); }
+        if(topic){ sql += " AND topic LIKE ?"; binds.push("%"+topic+"%"); }
+        sql += " ORDER BY RANDOM() LIMIT 200";
+
+        const {results} = await env.DB.prepare(sql).bind(...binds).all();
+
+        const qs = [], seen = new Set();
+        for(const r of results){
+          const tq = theoryQuestionFromCard(r);
+          if(tq && !seen.has(tq.front)){
+            seen.add(tq.front);
+            qs.push({ ...tq, grade: r.grade, subject: r.subject || "General" });
+            if(qs.length >= count) break;
+          }
+        }
+        return json({ success:true, count: qs.length, questions: qs }, 200, c);
+      }
+
+      // Public answer grading
+      if(path === "/api/practice/check-public" && request.method === "POST"){
+        const body = await request.json().catch(()=>({}));
+        const { question, answer } = body;
+        if(!question || typeof answer !== "string") return json({error:"bad payload"}, 400, c);
+        return json({
+          success:true,
+          correct: answersMatch(question.answer, answer),
+          expected: question.answer,
+          given: answer,
+          kind: question.kind || "text"
+        }, 200, c);
+      }
+
+      return json({error:"Endpoint not found", path}, 404, c);
     }catch(err){
       console.error("worker error:", err);
-      return json({error:"Internal error", debug:String(err.message||err)}, 500, cors);
+      return json({error:"Internal error", debug:String(err.message||err)}, 500, c);
     }
   }
 };
