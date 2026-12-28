@@ -9,7 +9,7 @@ database_name = "peer_db"
 database_id = "f868485b-bba1-4158-b8f5-76b98fec8c79"
 
 [[r2_buckets]]
-binding = "R2"
+binding = "BUCKET"
 bucket_name = "peer2peer-uploads"
 
 [vars]
